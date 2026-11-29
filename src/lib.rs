@@ -1,6 +1,9 @@
+mod account_import;
 pub mod chat;
 pub mod cli;
 pub mod config;
+#[cfg(any(windows, test))]
+mod desktop_account;
 pub mod gateway;
 #[cfg(feature = "gui")]
 pub mod gui;

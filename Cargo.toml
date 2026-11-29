@@ -1,6 +1,6 @@
 [package]
 name = "aws-quick-bridge-rs"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 default-run = "aws-quick-bridge-rs"
 description = "Rust implementation of Amazon Quick (QuickWork) bridge with Magpie-style multi-account pool, Anthropic/OpenAI gateway, CC Switch integration, and GPUI desktop app."
@@ -8,7 +8,7 @@ license = "GPL-3.0-only"
 
 [features]
 default = ["gui"]
-gui = ["dep:block2", "dep:embed-resource", "dep:gpui", "dep:libc", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:raw-window-handle", "dep:ring", "dep:semver", "dep:tempfile", "dep:windows-sys", "dep:zip"]
+gui = ["dep:block2", "dep:embed-resource", "dep:gpui", "dep:libc", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:raw-window-handle", "dep:ring", "dep:semver", "dep:tempfile", "dep:zip"]
 
 [dependencies]
 # 异步运行时与网络栈
@@ -69,9 +69,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [target.'cfg(target_os = "windows")'.dependencies]
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"], optional = true }
-windows-sys = { version = "0.61", optional = true, features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security_Credentials",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

@@ -1,5 +1,5 @@
 use super::{Tag, decode_xml_entities};
-use crate::messages::call_id;
+use crate::messages::{call_id, cjk_language};
 use crate::toolbridge::ToolCallReply;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -71,7 +71,6 @@ pub(super) struct Decision {
 
 impl Decision {
     pub(super) fn read(tag: Tag<'_>) -> Option<Self> {
-        let question = tag.attr("question")?.trim().to_owned();
         let mut body = tag.body.trim();
         let mut options = Vec::new();
         while !body.is_empty() {
@@ -87,7 +86,17 @@ impl Decision {
             options.push(Choice { label, description });
             body = rest.trim();
         }
-        (!question.is_empty() && !options.is_empty()).then_some(Self { question, options })
+        if options.is_empty() {
+            return None;
+        }
+        let question = tag
+            .attr("question")
+            .filter(|question| !question.trim().is_empty())
+            .map_or_else(
+                || default_question(&options).to_owned(),
+                |question| question.trim().to_owned(),
+            );
+        Some(Self { question, options })
     }
 
     pub(super) fn write_markdown(&self, output: &mut String) {
@@ -144,6 +153,18 @@ impl Decision {
                 Some(json!({ "label": label, "description": choice.description }))
             })
             .collect()
+    }
+}
+
+fn default_question(options: &[Choice]) -> &'static str {
+    let text = options
+        .iter()
+        .flat_map(|choice| choice.label.chars().chain(choice.description.chars()));
+    match cjk_language(text) {
+        "Chinese" => "下一步怎么做？",
+        "Japanese" => "次にどうしますか？",
+        "Korean" => "다음에 무엇을 할까요?",
+        _ => "What should we do next?",
     }
 }
 

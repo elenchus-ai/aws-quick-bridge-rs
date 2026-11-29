@@ -2,7 +2,9 @@
 //! 采用 Ingot UI（Loopo）卡片和控件样式、Solar Bold SVG 矢量图标、
 //! 随应用提供的 MiSans 字体与矢量 SVG Logo，支持骨架屏加载动画与跨平台（macOS / Windows）运行。
 
+mod account_import_input;
 mod account_menu;
+mod accounts_import;
 mod activity;
 mod charts;
 mod components;
@@ -16,10 +18,11 @@ mod update;
 mod usage;
 mod view;
 
+use crate::account_import::AccountImporter;
 use crate::config::BridgeConfig;
 use crate::gateway::ccswitch::detect_lan_ip;
 use crate::gateway::{RunningServer, start_server};
-use crate::login::start_browser_sign_in;
+use crate::login::{BrowserSignInSubmitter, ManualCallback, start_browser_sign_in};
 use crate::pool::{
     AccountHealth, AccountPool, AccountSnapshot, LogLevel, NoAvailableAccount, PoolSnapshot,
 };
@@ -429,7 +432,19 @@ enum SignInState {
     #[default]
     Idle,
     Preparing,
-    Waiting(String),
+    Waiting(PendingSignIn),
+    Saving,
+    #[cfg(target_os = "windows")]
+    ImportingDesktop,
+}
+
+#[derive(Clone)]
+struct PendingSignIn {
+    start_url: String,
+    login_url: String,
+    authorize_url: Option<String>,
+    submitter: BrowserSignInSubmitter,
+    submitting: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,6 +463,7 @@ struct GuiShared {
     toasts: toasts::ToastQueue,
     sign_in: SignInState,
     sign_in_attempt: u64,
+    account_import: accounts_import::AccountImportState,
     probe_busy_model: Option<String>,
     probed_models: HashMap<String, String>,
     quota_loading_all: bool,
@@ -524,6 +540,7 @@ struct BridgeApp {
     account_filter: AccountFilter,
     account_page: usize,
     account_sort: tables::NumberSort,
+    account_import_input: Option<gpui::Entity<account_import_input::AccountImportInput>>,
     account_menu: Option<account_menu::AccountMenu>,
     log_filter: LogFilter,
     log_page_start: usize,
@@ -759,6 +776,7 @@ impl BridgeApp {
             account_filter: AccountFilter::All,
             account_page: 0,
             account_sort: tables::NumberSort::Default,
+            account_import_input: None,
             account_menu: None,
             log_filter: LogFilter::All,
             log_page_start: 0,
@@ -1083,7 +1101,7 @@ impl BridgeApp {
     fn cancel_login(&self) {
         let shutdown = {
             let mut st = self.shared.lock();
-            if matches!(st.sign_in, SignInState::Idle) {
+            if !matches!(st.sign_in, SignInState::Preparing | SignInState::Waiting(_)) {
                 return;
             }
             st.sign_in = SignInState::Idle;
@@ -1098,7 +1116,7 @@ impl BridgeApp {
     fn start_login(&self) {
         let attempt = {
             let mut st = self.shared.lock();
-            if !matches!(st.sign_in, SignInState::Idle) {
+            if !matches!(st.sign_in, SignInState::Idle) || st.account_import.is_busy() {
                 return;
             }
             st.sign_in = SignInState::Preparing;
@@ -1128,7 +1146,6 @@ impl BridgeApp {
                     return;
                 }
             };
-            let url = handle.start_url.clone();
             {
                 let mut st = shared.lock();
                 if st.sign_in_attempt != attempt || !matches!(st.sign_in, SignInState::Preparing) {
@@ -1138,12 +1155,15 @@ impl BridgeApp {
                     return;
                 }
                 *pending_slot.lock() = handle.take_shutdown();
-                st.sign_in = SignInState::Waiting(url.clone());
+                st.sign_in = SignInState::Waiting(PendingSignIn {
+                    start_url: handle.start_url.clone(),
+                    login_url: handle.login_url.clone(),
+                    authorize_url: None,
+                    submitter: handle.submitter(),
+                    submitting: false,
+                });
             }
             rev.fetch_add(1, Ordering::Release);
-            if open::that(&url).is_err() {
-                Self::push_toast_shared(&shared, &rev, "无法打开浏览器，请复制授权链接", true);
-            }
             let outcome = handle.wait().await;
             {
                 let mut st = shared.lock();
@@ -1151,26 +1171,30 @@ impl BridgeApp {
                     return;
                 }
                 let _ = pending_slot.lock().take();
-                st.sign_in = SignInState::Idle;
+                st.sign_in = SignInState::Saving;
             }
+            rev.fetch_add(1, Ordering::Release);
 
-            let record = match outcome {
-                Ok(record) => record,
+            let saved = match outcome {
+                Ok(record) => {
+                    let label = record.display_label();
+                    let key = record.key();
+                    AccountImporter::new(&pool)
+                        .import_verified(record)
+                        .await
+                        .map(|_| (label, key))
+                }
+                Err(error) => Err(error),
+            };
+            shared.lock().sign_in = SignInState::Idle;
+            let (label, key) = match saved {
+                Ok(saved) => saved,
                 Err(error) => {
                     Self::push_toast_shared(&shared, &rev, error.to_string(), true);
                     return;
                 }
             };
-            let label = record.display_label();
-            let key = record.key();
             let quota_reserved = shared.lock().quota_loading_keys.insert(key.clone());
-            if let Err(error) = pool.add_or_update_account(record) {
-                if quota_reserved {
-                    shared.lock().quota_loading_keys.remove(&key);
-                }
-                Self::push_toast_shared(&shared, &rev, error.to_string(), true);
-                return;
-            }
             Self::push_toast_shared(&shared, &rev, format!("已登录 {label}"), false);
             pool.log_info(format!("Signed in {label}"));
             if quota_reserved {
@@ -1180,6 +1204,136 @@ impl BridgeApp {
                 if let Err(error) = result {
                     Self::push_toast_shared(&shared, &rev, format!("{error:#}"), true);
                 }
+            }
+        });
+    }
+
+    fn open_login_in_browser(&self) {
+        let url = {
+            let st = self.shared.lock();
+            match &st.sign_in {
+                SignInState::Waiting(login) if !login.submitting => Some(
+                    login
+                        .authorize_url
+                        .as_ref()
+                        .unwrap_or(&login.start_url)
+                        .clone(),
+                ),
+                _ => None,
+            }
+        };
+        if let Some(url) = url
+            && open::that(url).is_err()
+        {
+            self.set_toast("无法打开浏览器，请复制链接后打开", true);
+        }
+    }
+
+    fn paste_login_callback(&self, cx: &mut Context<Self>) {
+        let Some(callback) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.set_toast("请先复制浏览器地址栏中的完整回调地址", true);
+            return;
+        };
+        let (attempt, submitter) = {
+            let mut st = self.shared.lock();
+            let attempt = st.sign_in_attempt;
+            let SignInState::Waiting(login) = &mut st.sign_in else {
+                return;
+            };
+            if login.submitting {
+                return;
+            }
+            login.submitting = true;
+            (attempt, login.submitter.clone())
+        };
+        self.bump_ui();
+        let shared = self.shared.clone();
+        let rev = self.ui_rev.clone();
+        self.rt.spawn(async move {
+            let result = submitter.submit_callback(&callback).await;
+            let mut st = shared.lock();
+            if st.sign_in_attempt != attempt {
+                return;
+            }
+            let SignInState::Waiting(login) = &mut st.sign_in else {
+                return;
+            };
+            match result {
+                Ok(ManualCallback::Authorize(url)) => {
+                    login.authorize_url = Some(url);
+                    login.submitting = false;
+                }
+                Ok(ManualCallback::Completed) => return,
+                Err(error) => {
+                    login.submitting = false;
+                    st.toasts
+                        .push(error.to_string(), None, true, Instant::now());
+                }
+            }
+            rev.fetch_add(1, Ordering::Release);
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    fn import_desktop_accounts(&self) {
+        {
+            let mut st = self.shared.lock();
+            if !matches!(st.sign_in, SignInState::Idle) {
+                return;
+            }
+            st.sign_in = SignInState::ImportingDesktop;
+        }
+        self.bump_ui();
+        let pool = self.pool.clone();
+        let history = self.quota_history.clone();
+        let shared = self.shared.clone();
+        let rev = self.ui_rev.clone();
+        self.rt.spawn(async move {
+            let cfg = pool.settings();
+            let result = crate::desktop_account::import_accounts(&cfg)
+                .await
+                .and_then(|records| {
+                    anyhow::ensure!(!records.is_empty(), "请先在 Amazon Quick Desktop 登录");
+                    pool.import_desktop_accounts(records)
+                        .context("保存账号失败")
+                });
+            shared.lock().sign_in = SignInState::Idle;
+            let keys = match result {
+                Ok(keys) if keys.is_empty() => {
+                    Self::push_toast_shared(&shared, &rev, "本机 Quick 账号已在账号池中", false);
+                    return;
+                }
+                Ok(keys) => keys,
+                Err(error) => {
+                    Self::push_toast_shared(&shared, &rev, error.to_string(), true);
+                    return;
+                }
+            };
+            let quota_keys = {
+                let accounts = pool.snapshot().accounts;
+                let mut st = shared.lock();
+                accounts
+                    .into_iter()
+                    .filter(|account| account.enabled && keys.contains(&account.key))
+                    .filter_map(|account| {
+                        st.quota_loading_keys
+                            .insert(account.key.clone())
+                            .then_some(account.key)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let count = keys.len();
+            Self::push_toast_shared(
+                &shared,
+                &rev,
+                format!("已导入 {count} 个本机 Quick 账号"),
+                false,
+            );
+            pool.log_info(format!("已导入 {count} 个本机 Quick 账号"));
+            for key in quota_keys {
+                let _ = Self::refresh_account_quota(&pool, &history, &key).await;
+                shared.lock().quota_loading_keys.remove(&key);
+                rev.fetch_add(1, Ordering::Release);
             }
         });
     }

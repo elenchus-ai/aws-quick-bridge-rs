@@ -1460,14 +1460,18 @@ impl BridgeApp {
             )
     }
 
-    fn pending_sign_in(
-        &self,
-        t: Theme,
-        shared: &GuiShared,
-        url: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let waiting = url.is_some();
+    fn pending_sign_in(&self, t: Theme, shared: &GuiShared, cx: &mut Context<Self>) -> Div {
+        let login = match &shared.sign_in {
+            SignInState::Waiting(login) => Some(login),
+            _ => None,
+        };
+        let saving = matches!(shared.sign_in, SignInState::Saving);
+        let status = match login {
+            Some(login) if login.submitting => "正在验证回调",
+            Some(_) => "等待浏览器授权",
+            None if saving => "正在保存账号",
+            None => "正在准备登录链接",
+        };
         Self::card(t)
             .flex()
             .flex_col()
@@ -1491,11 +1495,7 @@ impl BridgeApp {
                                 15.0,
                             ))
                             .child(Self::pill(
-                                if waiting {
-                                    "等待浏览器授权"
-                                } else {
-                                    "正在准备授权链接"
-                                },
+                                status,
                                 t.accent_text,
                                 t.accent_soft,
                                 t.accent_border,
@@ -1503,45 +1503,85 @@ impl BridgeApp {
                                 None,
                             )),
                     )
-                    .child(Self::button(
-                        t,
-                        "login-cancel",
-                        None,
-                        false,
-                        "取消",
-                        BtnVariant::Secondary,
-                        |this, _, _| this.cancel_login(),
-                        cx,
-                    )),
-            )
-            .child(
-                Self::field(t)
-                    .when_some(url, |el, url| {
-                        el.child(motion::fade_in(
-                            "login-url-ready",
-                            motion::CONTENT_FADE_DURATION,
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(Self::code_value(t, url.to_string()))
-                                .child(Self::copy_button(
-                                    t,
-                                    shared,
-                                    "login-url-copy",
-                                    "复制授权链接",
-                                    url.to_string(),
-                                    BtnVariant::Text(t.text_primary),
-                                    cx,
-                                )),
+                    .when(!saving, |el| {
+                        el.child(Self::button(
+                            t,
+                            "login-cancel",
+                            None,
+                            false,
+                            "取消",
+                            BtnVariant::Secondary,
+                            |this, _, _| this.cancel_login(),
+                            cx,
                         ))
-                    })
-                    .when(!waiting, |el| {
-                        el.child(Self::skeleton_bar(t, "sign-in-link", None, 8.0, 3.0))
                     }),
             )
+            .when_some(login, |el, login| {
+                let authorization_ready = login.authorize_url.is_some();
+                let (copy_label, copy_id) = if authorization_ready {
+                    ("复制授权链接", "login-authorization-copy")
+                } else {
+                    ("复制登录链接", "login-discovery-copy")
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(Self::button(
+                            t,
+                            "login-open-browser",
+                            None,
+                            false,
+                            "在浏览器打开",
+                            if login.submitting {
+                                BtnVariant::Disabled
+                            } else {
+                                BtnVariant::Primary
+                            },
+                            |this, _, _| this.open_login_in_browser(),
+                            cx,
+                        ))
+                        .child(Self::copy_button(
+                            t,
+                            shared,
+                            copy_id,
+                            copy_label,
+                            login
+                                .authorize_url
+                                .as_ref()
+                                .unwrap_or(&login.login_url)
+                                .clone(),
+                            BtnVariant::Text(t.text_primary),
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.text_muted)
+                        .child(if authorization_ready {
+                            "打开授权链接并授权。若浏览器无法打开回调页，复制地址栏中的完整回调地址。"
+                        } else {
+                            "添加其他账号时，可把登录链接粘贴到无痕窗口或另一台设备。若浏览器无法打开回调页，复制地址栏中的完整回调地址。"
+                        }),
+                )
+                .child(
+                    div().child(Self::button(
+                        t,
+                        "login-paste-callback",
+                        login.submitting.then_some("icons/refresh-bold.svg"),
+                        login.submitting,
+                        "粘贴回调地址",
+                        BtnVariant::Secondary,
+                        |this, _, cx| this.paste_login_callback(cx),
+                        cx,
+                    )),
+                )
+            })
+            .when(login.is_none(), |el| {
+                el.child(Self::skeleton_bar(t, "sign-in-link", None, 8.0, 3.0))
+            })
     }
 
     fn account_status(t: Theme, health: &AccountHealth) -> AnyElement {
@@ -1842,11 +1882,13 @@ impl BridgeApp {
         columns: u16,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (login_busy, login_url) = match &shared.sign_in {
-            SignInState::Idle => (false, None),
-            SignInState::Preparing => (true, None),
-            SignInState::Waiting(url) => (true, Some(url.as_str())),
+        let (login_busy, desktop_import_busy) = match &shared.sign_in {
+            SignInState::Idle => (false, false),
+            SignInState::Preparing | SignInState::Waiting(_) | SignInState::Saving => (true, false),
+            #[cfg(target_os = "windows")]
+            SignInState::ImportingDesktop => (false, true),
         };
+        let file_import_busy = shared.account_import.is_busy();
         let accounts = &self.snapshot.accounts;
         let enabled_count = accounts.iter().filter(|account| account.enabled).count();
         let filters = [
@@ -1880,26 +1922,87 @@ impl BridgeApp {
             self.account_menu = None;
         }
 
+        #[cfg(target_os = "windows")]
+        let desktop_import = (!login_busy).then(|| {
+            let (icon, label) = if desktop_import_busy {
+                ("icons/refresh-bold.svg", "正在导入本机 Quick 账号")
+            } else {
+                ("icons/link-round-bold.svg", "导入本机 Quick 账号")
+            };
+            Self::button(
+                t,
+                "acc-import-desktop",
+                Some(icon),
+                desktop_import_busy,
+                label,
+                if file_import_busy {
+                    BtnVariant::Disabled
+                } else {
+                    BtnVariant::Secondary
+                },
+                |this, _, _| {
+                    if this.shared.lock().account_import.is_busy() {
+                        return;
+                    }
+                    this.select_account_filter(AccountFilter::All);
+                    this.import_desktop_accounts();
+                },
+                cx,
+            )
+        });
+        #[cfg(not(target_os = "windows"))]
+        let desktop_import: Option<AnyElement> = None;
+        let show_add_account = !accounts.is_empty() && !login_busy;
+        let add_account_variant = if desktop_import_busy || file_import_busy {
+            BtnVariant::Disabled
+        } else {
+            BtnVariant::Primary
+        };
         let heading = div()
             .flex()
             .items_center()
             .justify_between()
             .min_h(px(32.0))
             .child(Self::page_heading(t, "账号池"))
-            .when(!accounts.is_empty() && !login_busy, |el| {
-                el.child(Self::button(
-                    t,
-                    "acc-add",
-                    Some("icons/user-plus-bold.svg"),
-                    false,
-                    "添加账号",
-                    BtnVariant::Primary,
-                    |this, _, _| {
-                        this.select_account_filter(AccountFilter::All);
-                        this.start_login();
-                    },
-                    cx,
-                ))
+            .when(!login_busy, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(!shared.account_import.is_open(), |el| {
+                            el.child(Self::button(
+                                t,
+                                "acc-import",
+                                Some("icons/document-text-bold.svg"),
+                                false,
+                                "导入账号",
+                                if desktop_import_busy {
+                                    BtnVariant::Disabled
+                                } else {
+                                    BtnVariant::Secondary
+                                },
+                                |this, window, cx| this.open_account_import(window, cx),
+                                cx,
+                            ))
+                        })
+                        .children(desktop_import)
+                        .when(show_add_account, |el| {
+                            el.child(Self::button(
+                                t,
+                                "acc-add",
+                                Some("icons/user-plus-bold.svg"),
+                                false,
+                                "添加账号",
+                                add_account_variant,
+                                |this, _, _| {
+                                    this.select_account_filter(AccountFilter::All);
+                                    this.start_login();
+                                },
+                                cx,
+                            ))
+                        }),
+                )
             });
 
         let toolbar = div()
@@ -1961,11 +2064,11 @@ impl BridgeApp {
                         "acc-sync",
                         Some("icons/link-round-bold.svg"),
                         false,
-                        "同步本地账号",
+                        "重载账号文件",
                         BtnVariant::Ghost,
                         |this, _, _| {
                             this.pool.reload_accounts_from_disk();
-                            this.set_toast("已同步本地账号", false);
+                            this.set_toast("已重载账号文件", false);
                         },
                         cx,
                     ))
@@ -2002,7 +2105,7 @@ impl BridgeApp {
                             Some("icons/user-plus-bold.svg"),
                             false,
                             "添加账号",
-                            BtnVariant::Primary,
+                            add_account_variant,
                             |this, _, _| {
                                 this.select_account_filter(AccountFilter::All);
                                 this.start_login();
@@ -2060,6 +2163,9 @@ impl BridgeApp {
             .flex_col()
             .gap(px(13.0))
             .child(heading)
+            .when(!login_busy && shared.account_import.is_open(), |el| {
+                el.child(self.render_account_import(t, &shared.account_import, cx))
+            })
             .when(login_busy, |el| {
                 el.child(motion::slide_fade(
                     "pending-sign-in-card",
@@ -2068,7 +2174,7 @@ impl BridgeApp {
                     0.0,
                     6.0,
                     SpringConfig::SMOOTH,
-                    motion::layout(self.pending_sign_in(t, shared, login_url, cx).id("sign-in")),
+                    motion::layout(self.pending_sign_in(t, shared, cx).id("sign-in")),
                 ))
             })
             .when(!login_busy || !accounts.is_empty(), |el| {

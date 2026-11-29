@@ -237,7 +237,7 @@ fn block(
         let Some(tail) = text.strip_prefix(open) else {
             continue;
         };
-        if !tail.starts_with(|ch: char| ch == '>' || ch.is_ascii_whitespace()) {
+        if !tag_boundary(tail) {
             continue;
         }
         if *closing_search == 0 {
@@ -251,12 +251,21 @@ fn block(
             let body_at = header.len() - tag.body.len();
             let has_content = !tag.empty
                 && match open {
-                    "<decision" => tag.attr("question").is_some_and(|q| !q.trim().is_empty()),
+                    "<decision" => tag.attributes.is_empty() || tag.attr("question").is_some(),
                     "<artifact" => tag.attr("title").is_some_and(|t| !t.trim().is_empty()),
                     _ => true,
                 };
             if !has_content || body_at >= MAX_HEADER_BYTES {
                 return Some((body_at, None));
+            }
+            if open == "<decision" {
+                let options = text[body_at..].trim_start();
+                if !options.strip_prefix("<option").is_some_and(tag_boundary) {
+                    if !done && text.len() < MAX_BLOCK_BYTES && "<option".starts_with(options) {
+                        return None;
+                    }
+                    return Some((body_at, None));
+                }
             }
             *closing_search = body_at;
         }
@@ -274,6 +283,10 @@ fn block(
         *closing_search = 0;
     }
     Some((1, None))
+}
+
+fn tag_boundary(text: &str) -> bool {
+    text.starts_with(|ch: char| ch == '>' || ch.is_ascii_whitespace())
 }
 
 fn citation(text: &str, done: bool) -> Option<(usize, Option<&str>)> {
@@ -450,6 +463,11 @@ mod tests {
 <option description='沿用方案 &quot;B&quot;，等待时间 > 1 秒'>直接设计</option>
 </decision>"#;
     const OPTIONS: &str = "下一步怎么推进？\n\n1. 先读代码 — 检查 A & B，再决定\n2. 直接设计 — 沿用方案 \"B\"，等待时间 > 1 秒";
+    const QUESTIONLESS: &str = r#"<decision>
+<option description="查看目录">检查代码</option>
+<option description="整理方案">开始设计</option>
+<option description="补齐说明">补充文档</option>
+</decision>"#;
 
     fn check_all_splits(input: &str, expected: &str) {
         assert_eq!(ReplyMarkup::render(input.into(), false).0, expected);
@@ -513,6 +531,54 @@ mod tests {
     }
 
     #[test]
+    fn questionless_decision_uses_a_default_question_and_keeps_all_options() {
+        check_all_splits(
+            QUESTIONLESS,
+            "\n\n下一步怎么做？\n\n1. 检查代码 — 查看目录\n2. 开始设计 — 整理方案\n3. 补充文档 — 补齐说明\n\n",
+        );
+        let mut markup = ReplyMarkup::new(true);
+        assert_eq!(markup.push("验证通过。\n\n<decision>\n"), "验证通过。\n\n");
+        let options = QUESTIONLESS.strip_prefix("<decision>\n").unwrap();
+        assert!(markup.push(&options[..4]).is_empty());
+        assert!(markup.push(&options[4..]).is_empty());
+        let (tail, call) = markup.finish(true);
+        assert!(tail.is_empty());
+        let call = call.unwrap();
+        assert_eq!(call.name, ASK_USER_QUESTION);
+        let input: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(input["questions"][0]["question"], "下一步怎么做？");
+        assert_eq!(
+            input["questions"][0]["options"],
+            serde_json::json!([
+                {"label":"检查代码","description":"查看目录"},
+                {"label":"开始设计","description":"整理方案"},
+                {"label":"补充文档","description":"补齐说明"}
+            ])
+        );
+    }
+
+    #[test]
+    fn literal_questionless_tags_do_not_hold_the_rest_of_the_reply() {
+        let mut markup = ReplyMarkup::new(true);
+        assert_eq!(markup.push("Syntax: <decision>"), "Syntax: ");
+        assert_eq!(
+            markup.push(" precedes the option tags."),
+            "<decision> precedes the option tags."
+        );
+        assert_eq!(markup.finish(true), (String::new(), None));
+    }
+
+    #[test]
+    fn an_empty_question_uses_the_language_of_the_options() {
+        let input =
+            "<decision question=' '><option>Review</option><option>Continue</option></decision>";
+        check_all_splits(
+            input,
+            "\n\nWhat should we do next?\n\n1. Review\n2. Continue\n\n",
+        );
+    }
+
+    #[test]
     fn sources_citations_and_artifacts_have_readable_fallbacks() {
         let input = r#"结论[@a1b2c3]。
 <sources>
@@ -545,14 +611,16 @@ mod tests {
                 "选项标签的示例 `{0}`。\n",
                 "````xml\n```\n{0}\n[@a1b2c3]\n````\n",
                 "~~~xml\n{0}\n~~~\n",
+                "```xml\n{1}\n```\n",
                 "- ```xml\n  文本\n\n  {0}\n  ```\n",
                 "    <decision question=\"XML\"><option>示例</option></decision>\n",
                 "> <decision question=\"引用\"><option>示例</option></decision>\n",
                 "\\[@a1b2c3]、[@a1b2c3](https://example.com)、[@someone]\n",
                 "<select><option value='1'>HTML</option></select>\n",
-                "<decision mode='config'>配置</decision>\n"
+                "<decision mode='config'><option>test</option><option>production</option></decision>\n"
             ),
-            DECISION.replace('\n', " ")
+            DECISION.replace('\n', " "),
+            QUESTIONLESS
         );
         check_all_splits(&examples, &examples);
         assert_eq!(

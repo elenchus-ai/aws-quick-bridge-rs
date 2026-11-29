@@ -8,7 +8,7 @@ use crate::gateway::ccswitch::{
     APPS, CLAUDE_DESKTOP_APP, detect_lan_ip, endpoint_for, import_link,
 };
 use crate::gateway::start_server;
-use crate::login::start_browser_sign_in;
+use crate::login::{ManualCallback, start_browser_sign_in};
 use crate::pool::AccountPool;
 use crate::qbs;
 use crate::upstream::{TurnInput, UpstreamSession, chat};
@@ -39,9 +39,10 @@ pub enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// 打开浏览器登录 Amazon Quick 账号并加入账号池
+    /// 登录 Amazon Quick 账号并加入账号池
     Login {
-        #[arg(long)]
+        /// 输出登录链接，等待浏览器或手动回调
+        #[arg(long, visible_alias = "no-browser")]
         no_open: bool,
     },
     /// 查看网关状态、API Key、全部账号与额度
@@ -54,6 +55,11 @@ pub enum Command {
         /// 按邮箱 / account_id / key 移除账号
         #[arg(long)]
         remove: Option<String>,
+    },
+    /// 导入账号凭据
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
     },
     /// 发送极简探测请求并输出上游 resolved_model_id（如 us.anthropic.claude-opus-5-5）
     Probe {
@@ -92,6 +98,18 @@ pub enum Command {
     },
     /// 移除本地保存的账号凭据（不传参数时清除全部账号）
     Logout { account: Option<String> },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AccountCommand {
+    /// 从文件或标准输入导入 Bridge、Magpie 或 JSONL 凭据
+    Import {
+        /// 凭据文件路径，使用 - 从标准输入读取
+        file: std::path::PathBuf,
+        /// 更新账号池中身份相同的记录
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
 
 fn display_base(host: &str, port: u16) -> String {
@@ -182,47 +200,52 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             let pool = AccountPool::load()?;
             let settings = pool.settings();
             let handle = start_browser_sign_in(&settings).await?;
+            let submitter = handle.submitter();
             println!(
-                "Sign in to Amazon Quick in the browser:\n\n  {}\n",
-                handle.start_url
+                "Open this Amazon Quick sign-in link in a browser.\n\n  {}\n",
+                handle.login_url
             );
-            if !no_open {
-                let _ = open::that(&handle.start_url);
+            println!("If the browser cannot open a local callback, paste its full address here.");
+            if !no_open && open::that(&handle.start_url).is_err() {
+                eprintln!("Could not open the browser. Copy the link above to continue.");
             }
 
-            // 支持从远程浏览器复制 localhost 回调地址后直接粘贴到标准输入完成登录。
-            let _stdin_task = std::thread::spawn(|| {
-                let stdin = std::io::stdin();
-                for line in stdin.lock().lines().map_while(Result::ok) {
-                    let trimmed = line.trim().to_string();
-                    if let Ok(mut u) = url::Url::parse(&trimmed)
-                        && matches!(u.host_str(), Some("localhost") | Some("127.0.0.1"))
-                    {
-                        let _ = u.set_host(Some("127.0.0.1"));
-                        let client = reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .build();
-                        if let Ok(c) = client {
-                            let url_str = u.to_string();
-                            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                            {
-                                rt.block_on(async {
-                                        if let Ok(r) = c.get(&url_str).send().await
-                                            && let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok()) {
-                                                println!("\nNow open this page, and paste the address it ends on:\n\n  {loc}\n");
-                                            }
-                                    });
-                            }
+            let (input, mut pasted_urls) = tokio::sync::mpsc::channel::<String>(1);
+            // A dedicated thread lets Ctrl-C or the browser complete sign-in while stdin blocks.
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    if input.blocking_send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            let manual = tokio::spawn(async move {
+                while let Some(url) = pasted_urls.recv().await {
+                    match submitter.submit_callback(&url).await {
+                        Ok(ManualCallback::Authorize(next)) => {
+                            println!(
+                                "\nOpen the authorization page, then paste its full callback address.\n\n  {next}\n"
+                            );
                         }
+                        Ok(ManualCallback::Completed) => break,
+                        Err(error) => eprintln!("{error}"),
                     }
                 }
             });
 
-            let record = handle.wait().await?;
+            let result = tokio::select! {
+                result = handle.wait() => result,
+                signal = tokio::signal::ctrl_c() => {
+                    signal.map_err(anyhow::Error::from)
+                        .and_then(|()| Err(anyhow::anyhow!("sign-in was cancelled")))
+                }
+            };
+            manual.abort();
+            let record = result?;
             let label = record.display_label();
-            pool.add_or_update_account(record)?;
+            crate::account_import::AccountImporter::new(&pool)
+                .import_verified(record)
+                .await?;
             println!("Signed in as {label}.");
             Ok(())
         }
@@ -308,6 +331,47 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     acc.region,
                     acc.enabled
                 );
+            }
+            Ok(())
+        }
+        Command::Account {
+            command: AccountCommand::Import { file, overwrite },
+        } => {
+            use crate::account_import::AccountImporter;
+
+            let preview = tokio::task::spawn_blocking(move || {
+                if file.as_os_str() == "-" {
+                    AccountImporter::preview_reader(std::io::stdin().lock())
+                } else {
+                    AccountImporter::preview_file(&file)
+                }
+            })
+            .await??;
+            if preview.ready == 0 && preview.failed.is_empty() {
+                bail!("账号数据没有条目");
+            }
+            let pool = AccountPool::load()?;
+            let importer = AccountImporter::new(&pool);
+            let prepared = importer.prepare(preview, overwrite).await;
+            let report = match importer.commit(&prepared, overwrite) {
+                Ok(report) => report,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    importer.commit(&prepared, overwrite)?
+                }
+            };
+            println!(
+                "新增 {}，更新 {}，跳过 {}，失败 {}",
+                report.added,
+                report.updated,
+                report.skipped,
+                report.failed.len()
+            );
+            for (label, reason) in &report.failed {
+                eprintln!("{label}：{reason}");
+            }
+            if !report.failed.is_empty() {
+                bail!("部分账号未能导入");
             }
             Ok(())
         }

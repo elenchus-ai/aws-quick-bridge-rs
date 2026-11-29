@@ -8,7 +8,8 @@ use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -388,6 +389,9 @@ pub struct AccountRecord {
     pub redirect_uri: String,
     #[serde(default)]
     pub device_id: String,
+    /// Windows Credential Manager target for an account managed by Quick Desktop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desktop_credential: String,
     /// 多账号池启用开关（默认 true 以兼容旧版凭据文件）。
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -424,7 +428,9 @@ impl AccountRecord {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.auth_type == "oauth" && !self.access.trim().is_empty()
+        self.auth_type == "oauth"
+            && (!self.access.trim().is_empty()
+                || cfg!(windows) && !self.desktop_credential.is_empty())
     }
 }
 
@@ -520,12 +526,42 @@ pub fn rotate_api_key() -> Result<String> {
 
 /// 从 `accounts.json` 加载全部账号，并自动合并旧版 `account.json`（兼容 Node.js CLI）。
 pub fn load_accounts() -> AccountsFile {
-    let mut file: AccountsFile = fs::read_to_string(accounts_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    load_accounts_from(&home_dir())
+}
 
-    if let Ok(raw) = fs::read_to_string(legacy_account_path())
+pub(crate) fn load_accounts_from(dir: &Path) -> AccountsFile {
+    merge_legacy_account(dir, read_accounts_file(dir).unwrap_or_default())
+}
+
+fn read_accounts_file(dir: &Path) -> Result<AccountsFile> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AccountDocument {
+        #[serde(default)]
+        primary_key: String,
+        accounts: Vec<AccountRecord>,
+    }
+
+    let raw = match fs::read_to_string(dir.join("accounts.json")) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(AccountsFile::default()),
+        Err(error) => return Err(error).context("无法读取 accounts.json"),
+    };
+    let file: AccountDocument = serde_json::from_str(&raw).map_err(|error| {
+        anyhow::anyhow!(
+            "accounts.json 格式错误（第 {} 行，第 {} 列）",
+            error.line(),
+            error.column()
+        )
+    })?;
+    Ok(AccountsFile {
+        primary_key: file.primary_key,
+        accounts: file.accounts,
+    })
+}
+
+fn merge_legacy_account(dir: &Path, mut file: AccountsFile) -> AccountsFile {
+    if let Ok(raw) = fs::read_to_string(dir.join("account.json"))
         && let Ok(legacy) = serde_json::from_str::<AccountRecord>(&raw)
         && legacy.is_valid()
     {
@@ -548,58 +584,149 @@ pub fn load_accounts() -> AccountsFile {
     file
 }
 
-pub fn save_accounts(file: &AccountsFile) -> Result<()> {
-    write_secure_json(&accounts_path(), file)?;
-    // 同步写入主账号（或首个账号）到旧版 account.json，便于与原工具互通。
-    let primary = file
+/// Serializes each account-file read/modify/write transaction across Bridge processes.
+pub(crate) struct LockedAccountFiles<'a> {
+    dir: &'a Path,
+    _lock: File,
+}
+
+impl<'a> LockedAccountFiles<'a> {
+    pub(crate) fn acquire(dir: &'a Path) -> Result<Self> {
+        fs::create_dir_all(dir).context("无法创建账号目录")?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(dir.join("accounts.lock"))
+            .context("无法打开账号文件锁")?;
+        lock.lock().context("无法锁定账号文件")?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    pub(crate) fn load(&self) -> Result<AccountsFile> {
+        Ok(merge_legacy_account(
+            self.dir,
+            read_accounts_file(self.dir)?,
+        ))
+    }
+
+    pub(crate) fn save(&self, file: &AccountsFile) -> Result<()> {
+        let file = accounts_for_storage(file);
+        write_secure_json(&self.dir.join("accounts.json"), file.as_ref())?;
+        // Mirror the primary account for the older Node.js bridge.
+        let primary = file
+            .accounts
+            .iter()
+            .find(|a| a.key() == file.primary_key)
+            .or_else(|| file.accounts.first());
+        let legacy = self.dir.join("account.json");
+        if let Some(account) = primary {
+            let _ = write_secure_json(&legacy, account);
+        } else {
+            let _ = fs::remove_file(&legacy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_account(&self, key: &str) -> Result<AccountsFile> {
+        let mut file = self.load()?;
+        file.accounts
+            .retain(|a| a.key() != key && a.account_id != key);
+        if !file.accounts.iter().any(|a| a.key() == file.primary_key) {
+            file.primary_key = file.accounts.first().map(|a| a.key()).unwrap_or_default();
+        }
+        self.save(&file)?;
+        Ok(file)
+    }
+}
+
+fn accounts_for_storage(file: &AccountsFile) -> std::borrow::Cow<'_, AccountsFile> {
+    // Quick Desktop owns these sessions. Persist the account reference only.
+    if !file
         .accounts
         .iter()
-        .find(|a| a.key() == file.primary_key)
-        .or_else(|| file.accounts.first());
-    if let Some(acc) = primary {
-        let _ = write_secure_json(&legacy_account_path(), acc);
-    } else {
-        let _ = fs::remove_file(legacy_account_path());
+        .any(|account| !account.desktop_credential.is_empty())
+    {
+        return std::borrow::Cow::Borrowed(file);
     }
-    Ok(())
+    let mut stored = file.clone();
+    for account in &mut stored.accounts {
+        if !account.desktop_credential.is_empty() {
+            account.access.clear();
+            account.refresh.clear();
+            account.id_token.clear();
+            account.client_id.clear();
+            account.client_secret.clear();
+            account.expires = 0;
+        }
+    }
+    std::borrow::Cow::Owned(stored)
+}
+
+pub fn save_accounts(file: &AccountsFile) -> Result<()> {
+    LockedAccountFiles::acquire(&home_dir())?.save(file)
 }
 
 /// 新增或更新已登录账号；重新登录同一账号时保留其固定 `device_id`。
-pub fn upsert_account(mut record: AccountRecord) -> Result<AccountsFile> {
-    let mut file = load_accounts();
-    let key = record.key();
-    if let Some(existing) = file.accounts.iter_mut().find(|a| a.key() == key) {
-        if !existing.device_id.is_empty() {
-            record.device_id = existing.device_id.clone();
-        }
-        record.enabled = existing.enabled;
-        *existing = record;
-    } else {
-        file.accounts.push(record);
-    }
-    if file.primary_key.is_empty() {
-        file.primary_key = key;
-    }
-    save_accounts(&file)?;
+pub fn upsert_account(record: AccountRecord) -> Result<AccountsFile> {
+    let dir = home_dir();
+    let locked = LockedAccountFiles::acquire(&dir)?;
+    let mut file = locked.load()?;
+    file.merge_account(record, true);
+    locked.save(&file)?;
     Ok(file)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountMerge {
+    Added,
+    Updated,
+    Skipped,
+}
+
+impl AccountsFile {
+    pub(crate) fn merge_account(
+        &mut self,
+        mut record: AccountRecord,
+        overwrite: bool,
+    ) -> AccountMerge {
+        let key = record.key();
+        let result = if let Some(existing) = self.accounts.iter_mut().find(|a| a.key() == key) {
+            if !overwrite {
+                return AccountMerge::Skipped;
+            }
+            if !existing.device_id.is_empty() {
+                record.device_id = existing.device_id.clone();
+            }
+            record.enabled = existing.enabled;
+            *existing = record;
+            AccountMerge::Updated
+        } else {
+            self.accounts.push(record);
+            AccountMerge::Added
+        };
+        if self.primary_key.is_empty() {
+            self.primary_key = key;
+        }
+        result
+    }
 }
 
 pub fn remove_account(key: &str) -> Result<AccountsFile> {
-    let mut file = load_accounts();
-    file.accounts
-        .retain(|a| a.key() != key && a.account_id != key);
-    if !file.accounts.iter().any(|a| a.key() == file.primary_key) {
-        file.primary_key = file.accounts.first().map(|a| a.key()).unwrap_or_default();
-    }
-    save_accounts(&file)?;
-    Ok(file)
+    LockedAccountFiles::acquire(&home_dir())?.remove_account(key)
 }
 
 pub fn remove_all_accounts() -> Result<()> {
+    let dir = home_dir();
+    let locked = LockedAccountFiles::acquire(&dir)?;
     let empty = AccountsFile::default();
-    save_accounts(&empty)?;
-    let _ = fs::remove_file(accounts_path());
-    let _ = fs::remove_file(legacy_account_path());
+    locked.save(&empty)?;
+    let _ = fs::remove_file(dir.join("accounts.json"));
+    let _ = fs::remove_file(dir.join("account.json"));
     Ok(())
 }
 
@@ -650,6 +777,39 @@ pub fn account_models(account_settings: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_accounts_save_a_reference_without_tokens() {
+        let file: AccountsFile = serde_json::from_value(json!({
+            "accounts": [
+                {
+                    "accountId": "desktop",
+                    "desktopCredential": "quickwork-social-fixture",
+                    "access": "desktop-access",
+                    "refresh": "desktop-refresh",
+                    "idToken": "desktop-id",
+                    "clientSecret": "desktop-secret",
+                    "expires": 1000
+                },
+                { "accountId": "browser", "access": "browser-access" }
+            ]
+        }))
+        .unwrap();
+        let stored = accounts_for_storage(&file);
+        let encoded = serde_json::to_string(stored.as_ref()).unwrap();
+        assert!(encoded.contains("quickwork-social-fixture"));
+        assert!(encoded.contains("browser-access"));
+        for secret in [
+            "desktop-access",
+            "desktop-refresh",
+            "desktop-id",
+            "desktop-secret",
+        ] {
+            assert!(!encoded.contains(secret));
+        }
+        assert_eq!(stored.accounts[0].expires, 0);
+        assert_eq!(file.accounts[0].access, "desktop-access");
+    }
 
     #[test]
     fn test_duration_ms() {

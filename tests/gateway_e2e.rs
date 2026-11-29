@@ -31,6 +31,7 @@ fn make_account(id: &str) -> AccountRecord {
         token_endpoint: String::new(),
         redirect_uri: String::new(),
         device_id: "11111111-1111-4111-8111-111111111111".into(),
+        desktop_credential: String::new(),
         enabled: true,
     }
 }
@@ -74,7 +75,7 @@ async fn test_gateway_http_routes_and_pool_failover() {
     // 在随机端口启动本地测试网关
     let srv = start_server(pool.clone(), "127.0.0.1", 0).await.unwrap();
     let base = format!("http://{}", srv.addr);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. /health 健康检查（无需鉴权）
     let health: Value = client

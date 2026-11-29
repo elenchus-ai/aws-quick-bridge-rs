@@ -94,6 +94,51 @@ fn oidc_endpoint(region: &str, cfg: &Settings) -> String {
     }
 }
 
+pub(crate) fn is_aws_region(region: &str) -> bool {
+    let Some((country, rest)) = region.split_once('-') else {
+        return false;
+    };
+    let Some((scope, zone)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    country.len() == 2
+        && country.bytes().all(|byte| byte.is_ascii_lowercase())
+        && scope
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase()))
+        && !zone.is_empty()
+        && zone.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(crate) fn canonical_quick_tenant(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches('/');
+    let url = if value.contains("://") {
+        Url::parse(value).ok()?
+    } else {
+        Url::parse(&format!("https://{value}")).ok()?
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.strip_suffix(".plato.ai.aws.dev")?;
+    let (cell, location) = host.split_once(".dp.appintegrations.")?;
+    let (region, stage) = location.split_once('.')?;
+    if cell.is_empty()
+        || !is_aws_region(region)
+        || !matches!(stage, "prod" | "beta" | "integ" | "dev")
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
 pub fn discovery_url(
     stage: &str,
     nonce: &str,
@@ -203,7 +248,7 @@ fn tokens_from(raw: &Value) -> TokenBundle {
     }
 }
 
-pub fn build_http_client(cfg: &Settings) -> Client {
+fn http_client_builder(cfg: &Settings) -> reqwest::ClientBuilder {
     let mut builder = Client::builder().timeout(Duration::from_secs(30));
     let proxy = cfg.proxy.trim();
     if matches!(
@@ -216,7 +261,19 @@ pub fn build_http_client(cfg: &Settings) -> Client {
     {
         builder = builder.proxy(p);
     }
-    builder.build().unwrap_or_else(|_| Client::new())
+    builder
+}
+
+pub fn build_http_client(cfg: &Settings) -> Client {
+    http_client_builder(cfg)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+pub(crate) fn import_http_client(cfg: &Settings) -> Result<Client, reqwest::Error> {
+    http_client_builder(cfg)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 async fn request_json(
@@ -266,7 +323,7 @@ async fn post_json(
     request_json(req, endpoint).await
 }
 
-async fn fetch_user_info(
+pub(crate) async fn fetch_user_info(
     client: &Client,
     stage: &str,
     tenant_url: &str,
@@ -434,24 +491,42 @@ pub fn session_fields(
         token_endpoint: base.token_endpoint.clone(),
         redirect_uri: base.redirect_uri.clone(),
         device_id,
+        desktop_credential: base.desktop_credential.clone(),
         enabled: base.enabled,
     })
 }
 
-/// 使用 refresh_token 向 OIDC 端点刷新访问令牌与用户信息。
-pub async fn refresh_account(
+/// Builds an identity from the latest Quick response without reusing earlier identity fields.
+pub(crate) fn verified_profile_record(
+    base: &AccountRecord,
+    tokens: &TokenBundle,
+    info: &UserInfo,
+    cfg: &Settings,
+) -> Result<AccountRecord> {
+    let mut base = base.clone();
+    base.account_id.clear();
+    base.email.clear();
+    base.actor_arn.clear();
+    let mut verified = session_fields(&base, tokens, info, cfg)?;
+    verified.account_id = [&verified.email, &info.user_name, &verified.actor_arn]
+        .into_iter()
+        .find(|identity| !identity.is_empty())
+        .cloned()
+        .ok_or_else(|| anyhow!("Quick 未返回可识别的账号身份"))?;
+    Ok(verified)
+}
+
+pub(crate) async fn refresh_tokens(
+    client: &Client,
     auth: &AccountRecord,
     cfg: &Settings,
-) -> std::result::Result<AccountRecord, OAuthError> {
+) -> std::result::Result<TokenBundle, OAuthError> {
     let token = auth.refresh.trim();
     if token.is_empty() || token == "none" {
         return Err(OAuthError::Expired(
             "Amazon Quick: no refresh token is stored; sign in again".into(),
         ));
     }
-    let stage = normalize_stage(&auth.stage);
-    let client = build_http_client(cfg);
-
     let ep = if !auth.token_endpoint.is_empty() {
         auth.token_endpoint.clone()
     } else {
@@ -466,7 +541,7 @@ pub async fn refresh_account(
     };
 
     let res = post_json(
-        &client,
+        client,
         &ep,
         &json!({
             "clientId": auth.client_id,
@@ -501,10 +576,22 @@ pub async fn refresh_account(
     if tokens.access_token.is_empty() {
         return Err(OAuthError::Other("refresh returned no access_token".into()));
     }
+    Ok(tokens)
+}
+
+/// 使用 refresh_token 向 OIDC 端点刷新访问令牌与用户信息。
+pub async fn refresh_account(
+    auth: &AccountRecord,
+    cfg: &Settings,
+) -> std::result::Result<AccountRecord, OAuthError> {
+    let stage = normalize_stage(&auth.stage);
+    let client = build_http_client(cfg);
+    let tokens = refresh_tokens(&client, auth, cfg).await?;
     let info = fetch_user_info(&client, &stage, &auth.tenant_url, &tokens, cfg).await?;
     let mut base = auth.clone();
     base.stage = stage;
-    session_fields(&base, &tokens, &info, cfg).map_err(|e| OAuthError::Other(e.to_string()))
+    verified_profile_record(&base, &tokens, &info, cfg)
+        .map_err(|e| OAuthError::Other(e.to_string()))
 }
 
 fn random_token() -> String {
@@ -550,6 +637,13 @@ pub struct LoginFlow {
     pub authorize_url: String,
 }
 
+fn discovery_value<'a>(query: &'a HashMap<String, String>, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .filter_map(|key| query.get(*key).map(|value| value.trim()))
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+}
+
 impl LoginFlow {
     pub fn new(stage: &str, port: u16, app_version: &str) -> Self {
         let stage = normalize_stage(stage);
@@ -577,68 +671,79 @@ impl LoginFlow {
         discovery_url(&self.stage, &self.nonce, self.port, &self.app_version, cfg)
     }
 
+    pub(crate) fn validate_discovery_callback(
+        &self,
+        query: &HashMap<String, String>,
+        cfg: &Settings,
+    ) -> std::result::Result<(), OAuthError> {
+        if !same_secret(
+            query.get("nonce").map(|s| s.as_str()).unwrap_or(""),
+            &self.nonce,
+        ) {
+            return Err(OAuthError::Step(400, "Discovery nonce mismatch.".into()));
+        }
+        if !self.authorize_url.is_empty() || !discovery_value(query, &["error"]).is_empty() {
+            return Ok(());
+        }
+        if discovery_value(query, &["issuerUrl", "issuer_url", "issuer"]).is_empty() {
+            return Err(OAuthError::Step(
+                400,
+                "The discovery callback did not provide an issuer.".into(),
+            ));
+        }
+        let region = discovery_value(query, &["idcRegion", "idc_region"]);
+        if !region.is_empty() && !is_aws_region(region) {
+            return Err(OAuthError::Step(
+                400,
+                "The discovery callback supplied an invalid AWS region.".into(),
+            ));
+        }
+        let tenant = discovery_value(query, &["tenantUrl", "tenant_url"]);
+        if !tenant.is_empty()
+            && tenant != cfg.data_plane_url
+            && canonical_quick_tenant(tenant).is_none()
+        {
+            return Err(OAuthError::Step(
+                400,
+                "The discovery callback supplied an invalid Quick tenant.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 处理发现回调：注册动态 OIDC 客户端并生成授权跳转地址。
     pub async fn process_discovery(
         &mut self,
         query: &HashMap<String, String>,
         cfg: &Settings,
     ) -> std::result::Result<String, OAuthError> {
-        let q = |keys: &[&str]| -> String {
-            for k in keys {
-                if let Some(v) = query.get(*k) {
-                    let t = v.trim();
-                    if !t.is_empty() {
-                        return t.to_string();
-                    }
-                }
-            }
-            String::new()
-        };
-
-        if !same_secret(
-            query.get("nonce").map(|s| s.as_str()).unwrap_or(""),
-            &self.nonce,
-        ) {
-            return Err(OAuthError::Step(400, "discovery nonce mismatch".into()));
-        }
-        if let Some(err) = query.get("error").filter(|s| !s.is_empty()) {
-            let desc = query
-                .get("error_description")
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            return Err(OAuthError::Step(
-                400,
-                format!("login failed: {err} {desc}").trim().to_string(),
-            ));
-        }
+        self.validate_discovery_callback(query, cfg)?;
         if !self.authorize_url.is_empty() {
             return Ok(self.authorize_url.clone());
         }
-
-        let issuer_url = q(&["issuerUrl", "issuer_url", "issuer"]);
-        if issuer_url.is_empty() {
+        if !discovery_value(query, &["error"]).is_empty() {
             return Err(OAuthError::Step(
                 400,
-                "discovery callback did not provide issuerUrl".into(),
+                "Quick declined the sign-in. Start the sign-in again.".into(),
             ));
         }
-        let idc_region = {
-            let r = q(&["idcRegion", "idc_region"]);
-            if !r.is_empty() {
-                r
-            } else {
-                "us-east-1".to_string()
-            }
+        let issuer_url = discovery_value(query, &["issuerUrl", "issuer_url", "issuer"]);
+        let idc_region = discovery_value(query, &["idcRegion", "idc_region"]);
+        let idc_region = if idc_region.is_empty() {
+            "us-east-1"
+        } else {
+            idc_region
         };
+        let tenant = discovery_value(query, &["tenantUrl", "tenant_url"]);
         self.discovery = Some(DiscoveryData {
-            issuer_url: issuer_url.clone(),
-            tenant_url: q(&["tenantUrl", "tenant_url"]),
-            idc_region: idc_region.clone(),
+            issuer_url: issuer_url.to_owned(),
+            tenant_url: canonical_quick_tenant(tenant).unwrap_or_else(|| tenant.to_owned()),
+            idc_region: idc_region.to_owned(),
         });
 
         let challenge = self.challenge();
         let client = build_http_client(cfg);
-        let reg_url = format!("{}/client/register", oidc_endpoint(&idc_region, cfg));
+        let reg_url = format!("{}/client/register", oidc_endpoint(idc_region, cfg));
         let scopes = social_scopes(&self.stage);
         let registered = post_json(
             &client,
@@ -654,7 +759,7 @@ impl LoginFlow {
             None,
         )
         .await
-        .map_err(|e| OAuthError::Step(502, format!("client registration failed: {e}")))?;
+        .map_err(|_| OAuthError::Step(502, "Quick client registration failed.".into()))?;
 
         self.client_id = first_value(&registered, &["clientId", "client_id"]);
         self.client_secret = first_value(&registered, &["clientSecret", "client_secret"]);
@@ -665,7 +770,7 @@ impl LoginFlow {
             ));
         }
         let scope_str = scopes.join(" ");
-        let auth_base = format!("{}/authorize", oidc_endpoint(&idc_region, cfg));
+        let auth_base = format!("{}/authorize", oidc_endpoint(idc_region, cfg));
         self.authorize_url = append_query(
             &auth_base,
             &[
@@ -678,7 +783,12 @@ impl LoginFlow {
                 ("code_challenge_method", "S256"),
             ],
         )
-        .map_err(|e| OAuthError::Step(502, format!("invalid authorize URL: {e}")))?;
+        .map_err(|_| {
+            OAuthError::Step(
+                502,
+                "Quick did not provide a valid authorization URL.".into(),
+            )
+        })?;
         Ok(self.authorize_url.clone())
     }
 
@@ -710,50 +820,63 @@ impl LoginFlow {
         Ok(tokens_from(&raw))
     }
 
-    /// 校验 OAuth 回调参数、换取令牌并拉取用户资料，返回完整的 `AccountRecord`。
-    pub async fn complete(
-        &mut self,
+    pub(crate) fn validate_authorization_callback(
+        &self,
         query: &HashMap<String, String>,
-        cfg: &Settings,
-    ) -> std::result::Result<AccountRecord, OAuthError> {
-        if let Some(err) = query.get("error").filter(|s| !s.is_empty()) {
-            let desc = query
-                .get("error_description")
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            return Err(OAuthError::Step(
-                400,
-                format!("login failed: {err} {desc}").trim().to_string(),
-            ));
-        }
+    ) -> std::result::Result<(), OAuthError> {
         if self.authorize_url.is_empty() || self.discovery.is_none() {
             return Err(OAuthError::Step(
                 400,
-                "the discovery step has not been completed yet".into(),
+                "Complete the Quick discovery step first.".into(),
             ));
         }
         if !same_secret(
             query.get("state").map(|s| s.as_str()).unwrap_or(""),
             &self.state,
         ) {
-            return Err(OAuthError::Step(400, "OAuth state mismatch".into()));
+            return Err(OAuthError::Step(400, "OAuth state mismatch.".into()));
         }
-        let code = query
+        let has_code = query
             .get("code")
-            .map(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| OAuthError::Step(400, "OAuth callback has no code".into()))?;
+            .is_some_and(|code| !code.trim().is_empty());
+        let has_error = query
+            .get("error")
+            .is_some_and(|error| !error.trim().is_empty());
+        if has_code == has_error {
+            return Err(OAuthError::Step(
+                400,
+                "The callback needs an authorization code or an error.".into(),
+            ));
+        }
+        Ok(())
+    }
 
+    /// 校验 OAuth 回调参数、换取令牌并拉取用户资料，返回完整的 `AccountRecord`。
+    pub async fn complete(
+        &mut self,
+        query: &HashMap<String, String>,
+        cfg: &Settings,
+    ) -> std::result::Result<AccountRecord, OAuthError> {
+        self.validate_authorization_callback(query)?;
+        if !discovery_value(query, &["error"]).is_empty() {
+            return Err(OAuthError::Step(
+                400,
+                "Quick declined the sign-in. Start the sign-in again.".into(),
+            ));
+        }
+        let code = &query["code"];
         let client = build_http_client(cfg);
-        let tokens = self
-            .exchange_code(&client, code, cfg)
-            .await
-            .map_err(|e| OAuthError::Step(502, format!("token exchange failed: {e}")))?;
+        let tokens = self.exchange_code(&client, code, cfg).await.map_err(|_| {
+            OAuthError::Step(
+                502,
+                "Quick token exchange failed. Start the sign-in again.".into(),
+            )
+        })?;
 
         let d = self.discovery.clone().unwrap();
         let info = fetch_user_info(&client, &self.stage, &d.tenant_url, &tokens, cfg)
             .await
-            .map_err(|e| OAuthError::Step(502, format!("user info failed: {e}")))?;
+            .map_err(|_| OAuthError::Step(502, "Quick could not verify this account.".into()))?;
 
         let token_endpoint = format!("{}/token", oidc_endpoint(&d.idc_region, cfg));
         let base = AccountRecord {
@@ -779,8 +902,40 @@ impl LoginFlow {
             token_endpoint,
             redirect_uri: self.redirect_uri.clone(),
             device_id: String::new(),
+            desktop_credential: String::new(),
             enabled: true,
         };
-        session_fields(&base, &tokens, &info, cfg).map_err(|e| OAuthError::Step(502, e.to_string()))
+        session_fields(&base, &tokens, &info, cfg).map_err(|_| {
+            OAuthError::Step(502, "Quick returned an incomplete account session.".into())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_does_not_use_the_previously_saved_identity() {
+        let saved: AccountRecord = serde_json::from_value(json!({
+            "accountId": "old@example.test",
+            "email": "old@example.test",
+            "displayName": "Old User",
+            "actorArn": "arn:aws:quicksight:us-east-1:123456789012:user/default/old",
+        }))
+        .unwrap();
+        let tokens = TokenBundle {
+            access_token: "fixture-access".into(),
+            ..TokenBundle::default()
+        };
+        let cfg = Settings::from_options(&serde_json::Map::new());
+        let profile = UserInfo {
+            user_name: "another-user".into(),
+            ..UserInfo::default()
+        };
+        let verified = verified_profile_record(&saved, &tokens, &profile, &cfg).unwrap();
+        assert_eq!(verified.account_id, "another-user");
+        assert!(verified.email.is_empty() && verified.actor_arn.is_empty());
+        assert!(verified_profile_record(&saved, &tokens, &UserInfo::default(), &cfg).is_err());
     }
 }

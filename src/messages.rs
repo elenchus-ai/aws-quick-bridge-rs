@@ -438,11 +438,14 @@ pub fn user_language(messages: &[Value]) -> &'static str {
         text.push_str(&strip_xml_blocks(&raw));
         text.push('\n');
     }
+    cjk_language(text.chars())
+}
 
+pub(crate) fn cjk_language(chars: impl Iterator<Item = char>) -> &'static str {
     let mut han = 0usize;
     let mut kana = 0usize;
     let mut hangul = 0usize;
-    for ch in text.chars() {
+    for ch in chars {
         let cp = ch as u32;
         if (0x3400..=0x4dbf).contains(&cp)
             || (0x4e00..=0x9fff).contains(&cp)

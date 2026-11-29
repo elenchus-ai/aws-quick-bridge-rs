@@ -27,6 +27,7 @@ for label, count in counts.items():
 PY"#;
 const DESKTOP_STDOUT: &str = "Today's count\n“示例”\t2\n";
 const MARKUP_PROMPT: &str = "展示下一步选项";
+const QUESTIONLESS_PROMPT: &str = "展示只有选项的决策卡";
 const MARKUP_EXAMPLE: &str = "<decision question='例子'><option>保留示例</option></decision>";
 const DECISION_ANSWER: &str = "Your questions have been answered: \"下一步怎么做？\"=\"开始设计\". You can now continue with these answers in mind.";
 const DECISION_CONTINUATION: &str = "收到，开始设计。";
@@ -163,12 +164,18 @@ async fn quick_turn(
                     json!({"text":"<client_tool_call>{invalid}</client_tool_call>"}),
                 )
                 .await;
-            } else if text == MARKUP_PROMPT {
+            } else if text == MARKUP_PROMPT || text == QUESTIONLESS_PROMPT {
+                let opening = if text == QUESTIONLESS_PROMPT {
+                    "sion>"
+                } else {
+                    r#"sion question="下一步怎么做？">"#
+                };
                 for chunk in [
                     "可以继续推进。[@a1",
                     "b2c3]\n\n<deci",
-                    r#"sion question="下一步怎么做？"><option description="梳理目录">检查代码</option>"#,
-                    "<option>开始设计</option></deci",
+                    opening,
+                    r#"<option description="梳理目录">检查代码</option>"#,
+                    r#"<option>开始设计</option><option description="补齐说明">补充文档</option></deci"#,
                     "sion>\n",
                     r#"<artifact title="提纲" type="text/markdown">- 第一项</artifact>"#,
                     r#"<sources><source title="示例文档" id="a1b2c3" url="https://example.com/guide"/></sources>"#,
@@ -549,8 +556,9 @@ async fn check_native_questions(
     turns: &mut mpsc::UnboundedReceiver<(String, Value)>,
     path: &str,
     model: &str,
+    prompt: &str,
 ) {
-    let user = json!({"role":"user","content":MARKUP_PROMPT});
+    let user = json!({"role":"user","content":prompt});
     let body = json!({
         "model":model, "max_tokens":512, "tools":[ask_user_question_tool()],
         "messages":[user],
@@ -574,6 +582,7 @@ async fn check_native_questions(
             .await
             .unwrap();
         let (_, asked) = turns.recv().await.unwrap();
+        assert_eq!(asked["text"], prompt);
         assert!(
             asked["custom_prompt"]
                 .as_str()
@@ -593,7 +602,8 @@ async fn check_native_questions(
                 "question":"下一步怎么做？", "header":"选择 1", "multiSelect":false,
                 "options":[
                     {"label":"检查代码","description":"梳理目录"},
-                    {"label":"开始设计","description":""}
+                    {"label":"开始设计","description":""},
+                    {"label":"补充文档","description":"补齐说明"}
                 ]
             }])
         );
@@ -649,12 +659,9 @@ async fn check_native_questions(
             .unwrap();
         turns.recv().await.unwrap();
         assert_eq!(response["stop_reason"], "end_turn");
-        assert!(
-            response["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("1. 检查代码")
-        );
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("下一步怎么做？\n\n1. 检查代码"));
+        assert!(text.contains("3. 补充文档 — 补齐说明"));
     }
 }
 
@@ -747,7 +754,9 @@ async fn resumes_after_restart_fails_over_on_quota_and_stops_on_disconnect() {
         ("/claude-desktop/v1/messages", "claude-opus-bridge"),
         ("/v1/messages", "claude-sonnet-4-6"),
     ] {
-        check_native_questions(&client, &first, &mut turns, path, model).await;
+        for prompt in [MARKUP_PROMPT, QUESTIONLESS_PROMPT] {
+            check_native_questions(&client, &first, &mut turns, path, model, prompt).await;
+        }
     }
     request(
         &client,

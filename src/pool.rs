@@ -11,14 +11,14 @@ mod request_stats;
 mod usage_stats;
 
 use crate::config::{
-    AccountRecord, AccountsFile, BridgeConfig, REFRESH_LEAD_MS, Settings, home_dir, load_accounts,
-    load_config, remove_account, save_accounts, save_config, upsert_account,
+    AccountMerge, AccountRecord, AccountsFile, BridgeConfig, LockedAccountFiles, REFRESH_LEAD_MS,
+    Settings, home_dir, load_accounts_from, load_config, save_config,
 };
 use crate::oauth::{OAuthError, refresh_account};
 use crate::qbs::{self, UsageReport};
 use crate::threads::{ThreadStore, digest};
 use crate::upstream::ContextUsage;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 #[cfg(feature = "gui")]
@@ -28,6 +28,7 @@ use request_stats::{RequestStatsStore, StatsUpdate};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -127,6 +128,8 @@ struct AccountsState {
 pub struct AccountPool {
     config: RwLock<BridgeConfig>,
     primary_key: RwLock<String>,
+    account_dir: PathBuf,
+    account_file: Mutex<()>,
     accounts: RwLock<AccountsState>,
     session_affinity: Mutex<HashMap<String, (String, Instant)>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -136,6 +139,13 @@ pub struct AccountPool {
     usage_stats: Arc<UsageStore>,
     last_resolved_model: RwLock<Option<String>>,
     changes_tx: broadcast::Sender<()>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImportCounts {
+    pub(crate) added: usize,
+    pub(crate) updated: usize,
+    pub(crate) skipped: usize,
 }
 
 #[derive(Debug)]
@@ -201,11 +211,12 @@ impl Drop for ActiveRequest {
 impl AccountPool {
     pub fn load() -> Result<Arc<Self>> {
         let cfg = load_config()?;
-        let accs = load_accounts();
-        Ok(Arc::new(Self::new(cfg, accs, &home_dir())))
+        let data_dir = home_dir();
+        let accs = load_accounts_from(&data_dir);
+        Ok(Arc::new(Self::new(cfg, accs, &data_dir)))
     }
 
-    fn new(cfg: BridgeConfig, accs: AccountsFile, data_dir: &std::path::Path) -> Self {
+    fn new(cfg: BridgeConfig, accs: AccountsFile, data_dir: &Path) -> Self {
         let (changes_tx, _) = broadcast::channel(64);
         let runtimes = accs
             .accounts
@@ -231,6 +242,8 @@ impl AccountPool {
         Self {
             config: RwLock::new(cfg),
             primary_key: RwLock::new(accs.primary_key),
+            account_dir: data_dir.to_owned(),
+            account_file: Mutex::new(()),
             accounts: RwLock::new(AccountsState {
                 records: runtimes,
                 in_flight: HashMap::new(),
@@ -301,13 +314,15 @@ impl AccountPool {
     }
 
     pub(crate) fn reload_accounts_from_disk(&self) {
-        let disk = load_accounts();
+        let _guard = self.account_file.lock();
+        let disk = load_accounts_from(&self.account_dir);
         let accs = &mut self.accounts.write().records;
         let old_map: HashMap<String, AccountRuntime> =
             accs.drain(..).map(|a| (a.record.key(), a)).collect();
-        for rec in disk.accounts {
+        for mut rec in disk.accounts {
             let key = rec.key();
             if let Some(mut prev) = old_map.get(&key).cloned() {
+                Self::keep_desktop_access(&mut rec, &prev.record);
                 if rec.expires > prev.record.expires
                     || rec.access != prev.record.access
                     || rec.enabled != prev.record.enabled
@@ -346,22 +361,128 @@ impl AccountPool {
     }
 
     pub fn add_or_update_account(&self, record: AccountRecord) -> Result<()> {
-        let file = upsert_account(record)?;
-        self.apply_accounts_file(file);
+        self.merge_imported_accounts(vec![record], true)?;
         Ok(())
     }
 
+    pub(crate) fn merge_imported_accounts(
+        &self,
+        records: Vec<AccountRecord>,
+        overwrite: bool,
+    ) -> Result<ImportCounts> {
+        let mut counts = ImportCounts::default();
+        if records.is_empty() {
+            return Ok(counts);
+        }
+        let _guard = self.account_file.lock();
+        let store = LockedAccountFiles::acquire(&self.account_dir)?;
+        let mut file = store.load()?;
+        let mut seen = HashSet::with_capacity(records.len());
+        for record in records {
+            // The first successfully prepared record wins within a batch.
+            if !seen.insert(record.key()) {
+                counts.skipped += 1;
+                continue;
+            }
+            match file.merge_account(record, overwrite) {
+                AccountMerge::Added => counts.added += 1,
+                AccountMerge::Updated => counts.updated += 1,
+                AccountMerge::Skipped => counts.skipped += 1,
+            }
+        }
+        if counts.added + counts.updated > 0 {
+            store.save(&file)?;
+            self.apply_accounts_file(file);
+        }
+        Ok(counts)
+    }
+
+    pub(crate) fn contains_import_credential(&self, record: &AccountRecord) -> bool {
+        self.accounts.read().records.iter().any(|account| {
+            let stored = &account.record;
+            let same_tenant = record.tenant_url.is_empty()
+                || record.tenant_url.trim_end_matches('/')
+                    == stored.tenant_url.trim_end_matches('/');
+            same_tenant
+                && ((!record.access.is_empty() && record.access == stored.access)
+                    || (!record.refresh.is_empty()
+                        && !record.client_id.is_empty()
+                        && record.refresh == stored.refresh
+                        && record.client_id == stored.client_id))
+        })
+    }
+
+    pub(crate) fn check_import_storage(&self) -> Result<()> {
+        let _guard = self.account_file.lock();
+        LockedAccountFiles::acquire(&self.account_dir)?.load()?;
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "gui"))]
+    pub(crate) fn import_desktop_accounts(
+        &self,
+        mut records: Vec<AccountRecord>,
+    ) -> Result<Vec<String>> {
+        let _guard = self.account_file.lock();
+        let store = LockedAccountFiles::acquire(&self.account_dir)?;
+        let mut file = store.load()?;
+        let mut imported = Vec::new();
+        let mut seen = HashSet::new();
+        let expired_accounts: HashSet<_> = self
+            .accounts
+            .read()
+            .records
+            .iter()
+            .filter(|account| matches!(account.health, AccountHealth::Expired { .. }))
+            .map(|account| account.record.key())
+            .collect();
+        records.sort_by_key(|record| std::cmp::Reverse(record.expires));
+        for mut record in records {
+            let key = record.key();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(existing) = file
+                .accounts
+                .iter_mut()
+                .find(|account| account.key() == key)
+            {
+                if existing.desktop_credential.is_empty() && !expired_accounts.contains(&key) {
+                    continue;
+                }
+                record.enabled = existing.enabled;
+                record.device_id.clone_from(&existing.device_id);
+                *existing = record;
+            } else {
+                file.accounts.push(record);
+            }
+            if file.primary_key.is_empty() {
+                file.primary_key = key.clone();
+            }
+            imported.push(key);
+        }
+        if !imported.is_empty() {
+            store.save(&file)?;
+            self.apply_accounts_file(file);
+        }
+        Ok(imported)
+    }
+
     pub fn delete_account(&self, key: &str) -> Result<()> {
-        let file = remove_account(key)?;
+        let _guard = self.account_file.lock();
+        let store = LockedAccountFiles::acquire(&self.account_dir)?;
+        let file = store.remove_account(key)?;
         self.apply_accounts_file(file);
         Ok(())
     }
 
     pub fn set_primary(&self, key: &str) -> Result<()> {
-        let mut file = load_accounts();
+        let _guard = self.account_file.lock();
+        let store = LockedAccountFiles::acquire(&self.account_dir)?;
+        let mut file = store.load()?;
         if file.accounts.iter().any(|a| a.key() == key) {
             file.primary_key = key.to_string();
-            save_accounts(&file)?;
+            store.save(&file)?;
             *self.primary_key.write() = key.to_string();
             self.notify();
         }
@@ -369,13 +490,15 @@ impl AccountPool {
     }
 
     pub fn set_enabled(&self, key: &str, enabled: bool) -> Result<()> {
-        let mut file = load_accounts();
+        let _guard = self.account_file.lock();
+        let store = LockedAccountFiles::acquire(&self.account_dir)?;
+        let mut file = store.load()?;
         for a in &mut file.accounts {
             if a.key() == key {
                 a.enabled = enabled;
             }
         }
-        save_accounts(&file)?;
+        store.save(&file)?;
         {
             let mut accs = self.accounts.write();
             if let Some(rt) = accs.records.iter_mut().find(|a| a.record.key() == key) {
@@ -391,15 +514,25 @@ impl AccountPool {
         Ok(())
     }
 
+    fn keep_desktop_access(record: &mut AccountRecord, cached: &AccountRecord) {
+        if !record.desktop_credential.is_empty()
+            && record.desktop_credential == cached.desktop_credential
+            && cached.expires > record.expires
+        {
+            record.access.clone_from(&cached.access);
+            record.expires = cached.expires;
+        }
+    }
+
     fn apply_accounts_file(&self, file: AccountsFile) {
         let accs = &mut self.accounts.write().records;
         let old: HashMap<String, AccountRuntime> =
             accs.drain(..).map(|a| (a.record.key(), a)).collect();
-        for rec in file.accounts {
+        for mut rec in file.accounts {
             let key = rec.key();
             if let Some(mut prev) = old.get(&key).cloned() {
-                let token_changed =
-                    prev.record.access != rec.access || prev.record.expires != rec.expires;
+                Self::keep_desktop_access(&mut rec, &prev.record);
+                let token_changed = !Self::same_credentials(&prev.record, &rec);
                 prev.record = rec;
                 if !prev.record.enabled {
                     prev.health = AccountHealth::Disabled;
@@ -876,6 +1009,33 @@ impl AccountPool {
         self.mark_expired_if_current(&attempted.key(), Some(attempted), reason.into());
     }
 
+    fn same_credentials(current: &AccountRecord, attempted: &AccountRecord) -> bool {
+        current.auth_type == attempted.auth_type
+            && current.access == attempted.access
+            && current.id_token == attempted.id_token
+            && current.refresh == attempted.refresh
+            && current.desktop_credential == attempted.desktop_credential
+            && current.expires == attempted.expires
+            && current.client_id == attempted.client_id
+            && current.client_secret == attempted.client_secret
+            && current.token_endpoint == attempted.token_endpoint
+            && current.idc_region == attempted.idc_region
+            && current.region == attempted.region
+            && current.stage == attempted.stage
+    }
+
+    fn same_refresh_identity(current: &AccountRecord, refreshed: &AccountRecord) -> bool {
+        let has_emails = !current.email.is_empty() && !refreshed.email.is_empty();
+        let email_matches = current.email.eq_ignore_ascii_case(&refreshed.email);
+        let has_actors = !current.actor_arn.is_empty() && !refreshed.actor_arn.is_empty();
+        let actor_matches = current.actor_arn == refreshed.actor_arn;
+        (!has_emails || email_matches)
+            && (!has_actors || actor_matches)
+            && (current.account_id == refreshed.account_id
+                || has_emails && email_matches
+                || has_actors && actor_matches)
+    }
+
     fn mark_expired_if_current(
         &self,
         account_key: &str,
@@ -893,15 +1053,17 @@ impl AccountPool {
         // A refresh or a new sign-in may have replaced the rejected credential.
         let current = &account.record;
         if let Some(attempted) = attempted
-            && (!current.enabled
-                || current.access != attempted.access
-                || current.id_token != attempted.id_token
-                || current.refresh != attempted.refresh
-                || current.expires != attempted.expires)
+            && (!current.enabled || !Self::same_credentials(current, attempted))
         {
             return;
         }
-        account.health = AccountHealth::Expired { reason };
+        if account.record.desktop_credential.is_empty() {
+            account.health = AccountHealth::Expired { reason };
+        } else {
+            // The next request can use a replacement token written by Quick Desktop.
+            account.record.access.clear();
+            account.record.expires = 0;
+        }
         drop(accounts);
         self.notify();
     }
@@ -919,6 +1081,51 @@ impl AccountPool {
         Ok(account.record.clone())
     }
 
+    fn commit_refresh(
+        &self,
+        attempted: &AccountRecord,
+        mut refreshed: AccountRecord,
+    ) -> Result<Option<AccountRecord>> {
+        let _guard = self.account_file.lock();
+        let store = LockedAccountFiles::acquire(&self.account_dir)?;
+        let mut file = store.load()?;
+        let key = attempted.key();
+        let Some(current) = file.accounts.iter_mut().find(|record| record.key() == key) else {
+            // The account was removed while the refresh request was in flight.
+            self.apply_accounts_file(file);
+            return Ok(None);
+        };
+        if !Self::same_credentials(current, attempted) {
+            // Account import or another process already stored newer credentials.
+            let current = current.clone();
+            self.apply_accounts_file(file);
+            return Ok(Some(current));
+        }
+
+        // A copied access token and refresh grant can belong to different users.
+        ensure!(
+            Self::same_refresh_identity(current, &refreshed),
+            "续期返回的 Quick 账号与当前账号不一致"
+        );
+        // Keep the established key when Quick returns an alias for the same identity.
+        refreshed.account_id.clone_from(&current.account_id);
+        refreshed.tenant_url.clone_from(&current.tenant_url);
+        if refreshed.email.is_empty() {
+            refreshed.email.clone_from(&current.email);
+        }
+        if refreshed.actor_arn.is_empty() {
+            refreshed.actor_arn.clone_from(&current.actor_arn);
+        }
+        refreshed.enabled = current.enabled;
+        if !current.device_id.is_empty() {
+            refreshed.device_id.clone_from(&current.device_id);
+        }
+        *current = refreshed.clone();
+        store.save(&file)?;
+        self.apply_accounts_file(file);
+        Ok(Some(refreshed))
+    }
+
     /// 确保指定账号令牌有效（按账号维度加锁去重，避免并发重复刷新）。
     pub async fn ensure_fresh(
         &self,
@@ -927,8 +1134,7 @@ impl AccountPool {
     ) -> std::result::Result<AccountRecord, OAuthError> {
         let current = self.refreshable_account(account_key)?;
 
-        let now_ms = Utc::now().timestamp_millis();
-        if !force && (current.expires == 0 || current.expires - now_ms > REFRESH_LEAD_MS) {
+        if !force && Self::has_fresh_access(&current) {
             return Ok(current);
         }
 
@@ -943,17 +1149,20 @@ impl AccountPool {
         // 等待期间，其他请求可能已经刷新或确认凭证失效。
         let latest = self.refreshable_account(account_key)?;
 
-        let now_ms = Utc::now().timestamp_millis();
-        if !force && (latest.expires == 0 || latest.expires - now_ms > REFRESH_LEAD_MS) {
+        if !force && Self::has_fresh_access(&latest) {
             return Ok(latest);
         }
 
         let cfg = self.settings();
+        #[cfg(windows)]
+        if !latest.desktop_credential.is_empty() {
+            return self.load_desktop_access(latest, &cfg).await;
+        }
         match refresh_account(&latest, &cfg).await {
-            Ok(refreshed) => {
-                let _ = self.add_or_update_account(refreshed.clone());
-                Ok(refreshed)
-            }
+            Ok(refreshed) => self
+                .commit_refresh(&latest, refreshed)
+                .map_err(|error| OAuthError::Other(format!("无法保存续期后的账号：{error}")))?
+                .ok_or_else(|| OAuthError::Expired("account not found".into())),
             Err(e) => {
                 if e.is_expired() {
                     self.mark_credentials_expired(&latest, e.to_string());
@@ -966,6 +1175,41 @@ impl AccountPool {
                 }
             }
         }
+    }
+
+    fn has_fresh_access(account: &AccountRecord) -> bool {
+        let now_ms = Utc::now().timestamp_millis();
+        if account.desktop_credential.is_empty() {
+            account.expires == 0 || account.expires - now_ms > REFRESH_LEAD_MS
+        } else {
+            !account.access.is_empty() && account.expires > now_ms
+        }
+    }
+
+    #[cfg(windows)]
+    async fn load_desktop_access(
+        &self,
+        previous: AccountRecord,
+        cfg: &Settings,
+    ) -> std::result::Result<AccountRecord, OAuthError> {
+        let key = previous.key();
+        let source = previous.desktop_credential.clone();
+        let verified = crate::desktop_account::refresh_session(previous, cfg)
+            .await
+            .map_err(|error| OAuthError::Other(error.to_string()))?;
+        let mut accounts = self.accounts.write();
+        let account = accounts
+            .records
+            .iter_mut()
+            .find(|account| {
+                account.record.key() == key && account.record.desktop_credential == source
+            })
+            .ok_or_else(|| OAuthError::Other("本机 Quick 账号已变更".into()))?;
+        if account.record.expires <= verified.expires {
+            account.record.access = verified.access;
+            account.record.expires = verified.expires;
+        }
+        Ok(account.record.clone())
     }
 
     pub async fn refresh_quota(&self, account_key: &str) -> Result<UsageReport> {
@@ -1071,6 +1315,157 @@ impl AccountPool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn import_record(account_id: &str, access: &str) -> AccountRecord {
+        serde_json::from_value(json!({
+            "accountId": account_id,
+            "tenantUrl": "https://example.test",
+            "access": access,
+            "refresh": "fixture-refresh",
+            "clientId": "fixture-client",
+            "deviceId": "fixture-device"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn account_import_preserves_preferences_and_deduplicates_each_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = AccountPool::new(BridgeConfig::default(), AccountsFile::default(), dir.path());
+        let mut original = import_record("primary", "old-access");
+        original.enabled = false;
+        pool.add_or_update_account(original.clone()).unwrap();
+        let mut replacement = import_record("primary", "new-access");
+        replacement.device_id = "new-device".into();
+        let other = import_record("other", "first-access");
+        let duplicate = import_record("other", "second-access");
+        let mut changes = pool.subscribe();
+
+        assert!(pool.contains_import_credential(&original));
+        assert_eq!(
+            pool.merge_imported_accounts(vec![replacement.clone(), other, duplicate], false)
+                .unwrap(),
+            ImportCounts {
+                added: 1,
+                updated: 0,
+                skipped: 2,
+            }
+        );
+        assert!(changes.try_recv().is_ok());
+        assert!(matches!(
+            changes.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            pool.merge_imported_accounts(vec![replacement], true)
+                .unwrap(),
+            ImportCounts {
+                added: 0,
+                updated: 1,
+                skipped: 0,
+            }
+        );
+        let stored = load_accounts_from(dir.path());
+        assert_eq!(stored.primary_key, original.key());
+        assert_eq!(stored.accounts[0].access, "new-access");
+        assert!(!stored.accounts[0].enabled);
+        assert_eq!(stored.accounts[0].device_id, original.device_id);
+        assert_eq!(stored.accounts[1].access, "first-access");
+        assert_eq!(pool.snapshot().accounts[0].health, AccountHealth::Disabled);
+    }
+
+    #[test]
+    fn account_import_leaves_a_corrupt_account_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = AccountsFile::default();
+        original.merge_account(import_record("primary", "stored-access"), true);
+        let pool = AccountPool::new(BridgeConfig::default(), original, dir.path());
+        let path = dir.path().join("accounts.json");
+        let corrupt = r#"{"accounts":["fixture-secret-that-must-not-be-reported"]}"#;
+        std::fs::write(&path, corrupt).unwrap();
+        let result = pool
+            .merge_imported_accounts(vec![import_record("other", "new-access")], false)
+            .unwrap_err();
+        assert!(!format!("{result:#}").contains("fixture-secret"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), corrupt);
+        assert_eq!(pool.snapshot().accounts[0].label, "primary");
+    }
+
+    #[test]
+    fn a_late_successful_refresh_preserves_an_import_from_another_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = AccountPool::new(BridgeConfig::default(), AccountsFile::default(), dir.path());
+        let old = import_record("primary", "old-access");
+        first.add_or_update_account(old.clone()).unwrap();
+        let second = AccountPool::new(
+            BridgeConfig::default(),
+            load_accounts_from(dir.path()),
+            dir.path(),
+        );
+        let replacement = import_record("primary", "imported-access");
+        second
+            .merge_imported_accounts(vec![replacement], true)
+            .unwrap();
+
+        let late = import_record("primary", "late-refresh-access");
+        let selected = first.commit_refresh(&old, late.clone()).unwrap().unwrap();
+        assert_eq!(selected.access, "imported-access");
+        assert_eq!(
+            first.refreshable_account(&old.key()).unwrap().access,
+            "imported-access"
+        );
+        assert_eq!(
+            load_accounts_from(dir.path()).accounts[0].access,
+            "imported-access"
+        );
+
+        second.delete_account(&old.key()).unwrap();
+        assert!(first.commit_refresh(&selected, late).unwrap().is_none());
+        assert!(load_accounts_from(dir.path()).accounts.is_empty());
+    }
+
+    #[test]
+    fn account_refresh_rejects_a_grant_returning_another_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = AccountPool::new(BridgeConfig::default(), AccountsFile::default(), dir.path());
+        let original = import_record("primary", "old-access");
+        pool.add_or_update_account(original.clone()).unwrap();
+        let wrong_identity = import_record("different", "different-access");
+        assert!(pool.commit_refresh(&original, wrong_identity).is_err());
+        assert_eq!(
+            load_accounts_from(dir.path()).accounts[0].access,
+            "old-access"
+        );
+    }
+
+    #[test]
+    fn account_file_lock_preserves_parallel_imports_from_distinct_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for account_id in ["one", "two"] {
+                let dir = dir.path();
+                let ready = &ready;
+                scope.spawn(move || {
+                    let pool =
+                        AccountPool::new(BridgeConfig::default(), AccountsFile::default(), dir);
+                    ready.wait();
+                    pool.merge_imported_accounts(
+                        vec![import_record(account_id, account_id)],
+                        false,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let file = load_accounts_from(dir.path());
+        assert_eq!(file.accounts.len(), 2);
+        assert!(
+            file.accounts
+                .iter()
+                .any(|account| account.key() == file.primary_key)
+        );
+    }
 
     #[test]
     fn session_bindings_expire_and_evict_the_oldest_at_capacity() {
