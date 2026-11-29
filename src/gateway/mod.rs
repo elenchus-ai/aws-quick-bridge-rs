@@ -500,6 +500,9 @@ async fn execute_request(
         Ok(mut turn) => {
             // Desktop 的后续回合也可能收到没有可调用工具的标记。
             turn.bridge |= desktop;
+            if matches!(api, ApiKind::Messages) {
+                turn.configure_native_questions(&chat_body);
+            }
             Arc::new(turn)
         }
         Err(e) => return api.error(400, &e.to_string(), "invalid_request_error", None),

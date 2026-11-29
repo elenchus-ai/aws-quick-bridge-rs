@@ -15,6 +15,7 @@ const PLOT_HEIGHT: f32 = 136.0;
 const AXIS_WIDTH: f32 = 54.0;
 const SPARKLINE_INSET: f32 = 2.0;
 const QUOTA_TREND_HEIGHT: f32 = 24.0;
+const PROTOCOL_RING_SIZE: f32 = 106.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum TrendMetric {
@@ -843,68 +844,64 @@ impl BridgeApp {
 
     fn protocol_ring(t: Theme, total: usize, slices: [(usize, Hsla); 3]) -> Div {
         let denom = total.max(1) as f32;
-        let targets = if total == 0 {
-            [0.0; 3]
-        } else {
-            [
-                slices[0].0 as f32 / denom,
-                slices[1].0 as f32 / denom,
-                slices[2].0 as f32 / denom,
-            ]
-        };
-        let colors = [slices[0].1, slices[1].1, slices[2].1];
+        let [messages, responses, chat] = slices.map(|(count, _)| count as f32 / denom);
+        let colors = slices.map(|(_, color)| color);
         div().flex().justify_center().child(
-            div()
-                .relative()
-                .size(px(106.0))
-                .child(
-                    motion::spring_values(
-                        "protocol-ring-slices",
-                        targets,
-                        SpringConfig::GENTLE,
-                        move |shares| {
+            motion::spring_values(
+                "protocol-ring-content",
+                [messages, responses, chat, 1.0],
+                SpringConfig::GENTLE,
+                move |[messages, responses, chat, progress]| {
+                    let (shares, count) =
+                        protocol_ring_frame([messages, responses, chat], total, progress);
+                    let visible_slices =
+                        std::array::from_fn(|index| (shares[index], colors[index]));
+                    let line_height = px(34.0);
+                    let number = if progress < 1.0 {
+                        motion::rolling_count_at(count, line_height).into_any_element()
+                    } else {
+                        motion::rolling_count("protocol-total", total as u64).into_any_element()
+                    };
+                    div()
+                        .relative()
+                        .size(px(PROTOCOL_RING_SIZE))
+                        .child(
                             canvas(
                                 |_, _, _| (),
                                 move |bounds, (), window, _| {
-                                    paint_ring_shares(
-                                        window,
-                                        bounds,
-                                        t,
-                                        [
-                                            (shares[0], colors[0]),
-                                            (shares[1], colors[1]),
-                                            (shares[2], colors[2]),
-                                        ],
-                                    );
+                                    paint_ring_shares(window, bounds, t, visible_slices);
                                 },
                             )
-                            .size_full()
-                        },
-                    )
-                    .settle_at_scale(106.0 * TAU * 0.5),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_size(px(21.0))
-                                .font(numeric_font())
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(motion::rolling_count("protocol-total", total as u64)),
+                            .size_full(),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child("次请求"),
-                        ),
-                ),
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .text_size(px(21.0))
+                                        .line_height(line_height)
+                                        .text_center()
+                                        .font(numeric_font())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(number),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_muted)
+                                        .child("次请求"),
+                                ),
+                        )
+                },
+            )
+            .with_initial_values([messages, responses, chat, 0.0])
+            .settle_at_scale(PROTOCOL_RING_SIZE * TAU * 0.5),
         )
     }
 }
@@ -1039,6 +1036,21 @@ fn paint_line(
     }
 }
 
+fn protocol_ring_frame(shares: [f32; 3], total: usize, progress: f32) -> ([f32; 3], f64) {
+    let progress = progress.clamp(0.0, 1.0);
+    let shares = shares.map(|share| share.max(0.0));
+    let sum: f32 = shares.iter().sum();
+    let scale = sum.max(1.0);
+    // Spend the visible sweep in protocol order so the divider positions stay fixed.
+    let mut remaining = sum.min(1.0) * progress;
+    let visible = shares.map(|share| {
+        let covered = (share / scale).min(remaining);
+        remaining -= covered;
+        covered
+    });
+    (visible, total as f64 * f64::from(progress))
+}
+
 fn paint_ring_shares(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -1050,15 +1062,8 @@ fn paint_ring_shares(
     let track = circle_bounds(center, radius);
     window.paint_quad(fill(track, t.border_subtle).corner_radii(radius));
 
-    let active_sum: f32 = slices.iter().map(|(share, _)| share.max(0.0)).sum();
-    let scale = if active_sum > 1.0 {
-        1.0 / active_sum
-    } else {
-        1.0
-    };
     let mut angle = -FRAC_PI_2;
-    for (raw_share, color) in slices {
-        let share = raw_share.max(0.0) * scale;
+    for (share, color) in slices {
         if share <= 0.001 {
             continue;
         }
@@ -1103,7 +1108,7 @@ fn paint_ring_shares(
 mod tests {
     use super::{
         Bounds, for_each_curve_segment, format_tokens, latency_bucket_x, latency_reveal_bounds,
-        point, px, size,
+        point, protocol_ring_frame, px, size,
     };
 
     #[test]
@@ -1153,6 +1158,23 @@ mod tests {
         assert!(middle.right() < latency_bucket_x(bounds, 23));
         assert!(finish.right() > latency_bucket_x(bounds, 23));
         assert!(finish.right() <= bounds.right());
+    }
+
+    #[test]
+    fn protocol_ring_counts_from_zero_as_the_clockwise_sweep_fills() {
+        let shares = [0.5, 0.25, 0.25];
+        assert_eq!(protocol_ring_frame(shares, 52, 0.0), ([0.0; 3], 0.0));
+        assert_eq!(
+            protocol_ring_frame(shares, 52, 0.375),
+            ([0.375, 0.0, 0.0], 19.5)
+        );
+        assert_eq!(
+            protocol_ring_frame(shares, 52, 0.875),
+            ([0.5, 0.25, 0.125], 45.5)
+        );
+        assert_eq!(protocol_ring_frame(shares, 52, 1.0), (shares, 52.0));
+        let (overlapping, _) = protocol_ring_frame([0.75, 0.75, -0.01], 52, 1.0);
+        assert_eq!(overlapping, [0.5, 0.5, 0.0]);
     }
 
     #[test]

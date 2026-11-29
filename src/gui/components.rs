@@ -439,7 +439,7 @@ impl Shimmer {
 }
 
 impl BridgeApp {
-    pub(super) fn sidebar_gateway_glow(t: Theme, running: bool) -> impl IntoElement {
+    pub(super) fn gateway_glow(t: Theme, running: bool, sidebar_width: Pixels) -> impl IntoElement {
         let [left, right] = if running {
             t.gateway_running_glow
         } else {
@@ -448,33 +448,41 @@ impl BridgeApp {
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                let radius = px(65.0);
-                // 只绘制模糊层，让色彩从侧栏底部向上散开。
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for (x, bottom_inset, color) in [(0.12, 16.0, left), (0.94, 36.0, right)] {
-                        let origin = point(
-                            bounds.left() + bounds.size.width * x - radius,
-                            bounds.bottom() - px(bottom_inset) - radius,
-                        );
-                        window.paint_shadows(
-                            Bounds::new(origin, size(radius * 2.0, radius * 2.0)),
-                            Corners::all(radius),
-                            &[BoxShadow {
-                                color,
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(50.0),
-                                spread_radius: px(0.0),
-                            }],
-                        );
-                    }
-                });
+                let bottom = bounds.bottom();
+                let left_edge = bounds.left();
+                // 横向的光晕从面板下沿露出，在接缝上方自然减弱。
+                for (center, extent, blur_radius, color) in [
+                    (
+                        point(left_edge + sidebar_width * 0.12, bottom - px(16.0)),
+                        size(px(144.0), px(144.0)),
+                        px(68.0),
+                        left.opacity(0.88),
+                    ),
+                    (
+                        point(left_edge + sidebar_width * 0.90, bottom + px(18.0)),
+                        size(px(230.0), px(50.0)),
+                        px(27.0),
+                        right.opacity(0.42),
+                    ),
+                ] {
+                    window.paint_shadows(
+                        Bounds::new(
+                            center - point(extent.width / 2.0, extent.height / 2.0),
+                            extent,
+                        ),
+                        Corners::all(extent.height / 2.0),
+                        &[BoxShadow {
+                            color,
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius,
+                            spread_radius: px(0.0),
+                        }],
+                    );
+                }
             },
         )
         .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .h(px(232.0))
+        .inset_0()
     }
 
     pub(super) fn text_tooltip(

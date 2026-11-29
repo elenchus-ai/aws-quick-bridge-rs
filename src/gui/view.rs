@@ -491,7 +491,6 @@ impl BridgeApp {
             }))
             .pb(px(12.0))
             .px(px(12.0))
-            .child(Self::sidebar_gateway_glow(t, shared.server_running))
             .child(
                 div()
                     .flex()
@@ -3322,6 +3321,11 @@ impl Render for BridgeApp {
             .bg(t.bg_window)
             .font(ui_font())
             .text_color(t.text_primary)
+            .child(Self::gateway_glow(
+                t,
+                shared.server_running,
+                px(SIDEBAR_WIDTH),
+            ))
             .child(self.render_sidebar(t, darkness, &shared, cx))
             .child(
                 div()

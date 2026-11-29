@@ -337,6 +337,16 @@ pub fn upstream_prompt_override() -> String {
     format!("{RELAYED_NOTE}\n\n{PLAIN_TEXT_NOTE}")
 }
 
+pub(crate) fn upstream_prompt_with_decision_cards() -> String {
+    format!(
+        "{RELAYED_NOTE}\n\nUse plain text and Markdown for the reply. When the user needs to choose, \
+         use a Quick decision card with the question and option descriptions. \
+         Wait for the user's choice before continuing. For other content, omit Quick interface markup \
+         such as artifacts, sources blocks and source markers. Give the source title and address in the text. \
+         Preserve any code or file contents the user requests."
+    )
+}
+
 const AGENT_PLACE: &str = "This conversation comes from a coding agent running in a terminal or editor on the user's own machine.";
 
 pub fn agent_neutral(text: &str) -> String {

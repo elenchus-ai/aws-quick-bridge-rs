@@ -28,6 +28,19 @@ struct RollFrame {
     remaining: f32,
 }
 
+impl RollFrame {
+    fn new(previous: SharedString, height: Pixels, remaining: f32, direction: f32) -> Self {
+        let travel = height * direction;
+        Self {
+            previous,
+            height,
+            outgoing: travel * (remaining - 1.0),
+            incoming: travel * remaining,
+            remaining,
+        }
+    }
+}
+
 struct NumberState {
     shown: Number,
     roll: Option<Roll>,
@@ -107,14 +120,12 @@ impl Roll {
     }
 
     fn frame(&self, height: Pixels, remaining: f32) -> RollFrame {
-        let travel = height * self.direction;
-        RollFrame {
-            previous: self.previous.text.clone(),
+        RollFrame::new(
+            self.previous.text.clone(),
             height,
-            outgoing: travel * (remaining - 1.0),
-            incoming: travel * remaining,
             remaining,
-        }
+            self.direction,
+        )
     }
 }
 
@@ -148,6 +159,17 @@ pub(in crate::gui) fn rolling_number(
 
 pub(in crate::gui) fn rolling_count(id: impl Into<ElementId>, count: u64) -> RollingNumber {
     rolling_number(id, count.to_string(), count as f64)
+}
+
+/// Display a fractional count driven by another animation's progress.
+pub(in crate::gui) fn rolling_count_at(value: f64, height: Pixels) -> Div {
+    let whole = value as u64;
+    let fraction = value.fract() as f32;
+    if fraction == 0.0 {
+        return div().h(height).child(whole.to_string());
+    }
+    let frame = RollFrame::new(whole.to_string().into(), height, 1.0 - fraction, 1.0);
+    animated_number(whole.saturating_add(1).to_string().into(), &frame)
 }
 
 fn same_digit_positions(previous: &str, next: &str) -> bool {

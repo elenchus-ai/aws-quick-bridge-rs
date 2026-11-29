@@ -26,6 +26,10 @@ for label, count in counts.items():
     print(label, count, sep='\t')
 PY"#;
 const DESKTOP_STDOUT: &str = "Today's count\n“示例”\t2\n";
+const MARKUP_PROMPT: &str = "展示下一步选项";
+const MARKUP_EXAMPLE: &str = "<decision question='例子'><option>保留示例</option></decision>";
+const DECISION_ANSWER: &str = "Your questions have been answered: \"下一步怎么做？\"=\"开始设计\". You can now continue with these answers in mind.";
+const DECISION_CONTINUATION: &str = "收到，开始设计。";
 
 #[expect(
     clippy::result_large_err,
@@ -140,6 +144,8 @@ async fn quick_turn(
                 }
             } else if text.starts_with("Tool result") && text.contains(DESKTOP_STDOUT) {
                 send(&mut ws, "text_delta", json!({"text": DESKTOP_STDOUT})).await;
+            } else if text.starts_with("Tool result") && text.contains(DECISION_ANSWER) {
+                send(&mut ws, "text_delta", json!({"text":DECISION_CONTINUATION})).await;
             } else if text.starts_with("blocked Desktop tool") {
                 send(&mut ws, "text_delta", json!({
                     "text":r#"<client_tool_call>{"name":"private_tool","arguments":{}}</client_tool_call>"#
@@ -157,6 +163,21 @@ async fn quick_turn(
                     json!({"text":"<client_tool_call>{invalid}</client_tool_call>"}),
                 )
                 .await;
+            } else if text == MARKUP_PROMPT {
+                for chunk in [
+                    "可以继续推进。[@a1",
+                    "b2c3]\n\n<deci",
+                    r#"sion question="下一步怎么做？"><option description="梳理目录">检查代码</option>"#,
+                    "<option>开始设计</option></deci",
+                    "sion>\n",
+                    r#"<artifact title="提纲" type="text/markdown">- 第一项</artifact>"#,
+                    r#"<sources><source title="示例文档" id="a1b2c3" url="https://example.com/guide"/></sources>"#,
+                    "\n```xml\n",
+                    MARKUP_EXAMPLE,
+                    "\n```\n",
+                ] {
+                    send(&mut ws, "text_delta", json!({"text":chunk})).await;
+                }
             } else if text.contains("quote allowance") {
                 send(&mut ws, "text_delta", json!({"text":LIMIT_NOTICE})).await;
                 send(&mut ws, "text_delta", json!({"text":" is an example."})).await;
@@ -378,6 +399,265 @@ fn desktop_request(
         .json(&body)
 }
 
+async fn check_quick_markup(
+    client: &reqwest::Client,
+    gateway: &RunningServer,
+    turns: &mut mpsc::UnboundedReceiver<(String, Value)>,
+) {
+    let user = json!([{"role":"user","content":MARKUP_PROMPT}]);
+    let mut expected = None;
+    for (route, body, whole_text, delta_text) in [
+        (
+            "claude-desktop/v1/messages",
+            json!({"model":"claude-opus-bridge", "max_tokens":512, "messages":user}),
+            "/content/0/text",
+            "/delta/text",
+        ),
+        (
+            "v1/responses",
+            json!({"model":"smart", "input":MARKUP_PROMPT}),
+            "/output_text",
+            "/delta",
+        ),
+        (
+            "v1/chat/completions",
+            json!({"model":"smart", "messages":user}),
+            "/choices/0/message/content",
+            "/choices/0/delta/content",
+        ),
+    ] {
+        for stream in [false, true] {
+            let mut request = body.clone();
+            request["stream"] = json!(stream);
+            let response = client
+                .post(format!("http://{}/{route}", gateway.addr))
+                .bearer_auth(SIGN_IN)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let (_, turn) = turns.recv().await.unwrap();
+            assert_eq!(turn["text"], MARKUP_PROMPT);
+            let shown = if stream {
+                response
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|&data| data != "[DONE]")
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                    .filter_map(|event| event.pointer(delta_text)?.as_str().map(str::to_owned))
+                    .collect::<String>()
+            } else {
+                serde_json::from_str::<Value>(&response)
+                    .unwrap()
+                    .pointer(whole_text)
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned()
+            };
+            if let Some(expected) = &expected {
+                assert_eq!(&shown, expected, "{route}, stream = {stream}");
+            } else {
+                assert!(shown.contains("下一步怎么做？\n\n1. 检查代码 — 梳理目录\n2. 开始设计"));
+                assert!(shown.contains("**提纲**\n\n- 第一项"));
+                assert!(shown.contains("可以继续推进。〔来源 a1b2c3〕"));
+                assert!(shown.contains("[示例文档](<https://example.com/guide>)"));
+                assert!(shown.contains(&format!("```xml\n{MARKUP_EXAMPLE}\n```")));
+                assert_eq!(shown.matches("<decision").count(), 1);
+                assert!(!shown.contains("<artifact"));
+                assert!(!shown.contains("<sources"));
+                expected = Some(shown);
+            }
+        }
+    }
+}
+
+fn ask_user_question_tool() -> Value {
+    json!({
+        "name":"AskUserQuestion",
+        "input_schema": {
+            "type":"object", "required":["questions"], "additionalProperties":false,
+            "properties": {
+                "questions": {
+                    "type":"array", "minItems":1, "maxItems":4,
+                    "items": {
+                        "type":"object", "required":["question","header","options","multiSelect"],
+                        "properties":{
+                            "question":{"type":"string"}, "header":{"type":"string"},
+                            "multiSelect":{"type":"boolean"},
+                            "options":{
+                                "type":"array", "minItems":2, "maxItems":4,
+                                "items":{
+                                    "type":"object", "required":["label","description"],
+                                    "properties":{"label":{"type":"string"},"description":{"type":"string"}}
+                                }
+                            }
+                        }
+                    }
+                },
+                "answers":{"type":"object"}
+            }
+        }
+    })
+}
+
+fn read_question_response(response: &str, stream: bool) -> (Value, Value) {
+    if !stream {
+        let response: Value = serde_json::from_str(response).unwrap();
+        assert_eq!(response["stop_reason"], "tool_use");
+        return (
+            response["content"][0].clone(),
+            response["content"][1].clone(),
+        );
+    }
+    let events: Vec<Value> = response
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["delta"]["stop_reason"] == "tool_use")
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|e| e["delta"]["text"].as_str())
+        .collect();
+    let mut call = events
+        .iter()
+        .find_map(|e| {
+            let block = &e["content_block"];
+            (block["type"] == "tool_use").then(|| block.clone())
+        })
+        .unwrap();
+    let input: String = events
+        .iter()
+        .filter_map(|e| e["delta"]["partial_json"].as_str())
+        .collect();
+    call["input"] = serde_json::from_str(&input).unwrap();
+    (json!({"type":"text","text":text}), call)
+}
+
+async fn check_native_questions(
+    client: &reqwest::Client,
+    gateway: &RunningServer,
+    turns: &mut mpsc::UnboundedReceiver<(String, Value)>,
+    path: &str,
+    model: &str,
+) {
+    let user = json!({"role":"user","content":MARKUP_PROMPT});
+    let body = json!({
+        "model":model, "max_tokens":512, "tools":[ask_user_question_tool()],
+        "messages":[user],
+    });
+    let request_to_gateway = |request: Value| {
+        client
+            .post(format!("http://{}{path}", gateway.addr))
+            .bearer_auth(SIGN_IN)
+            .json(&request)
+    };
+    for stream in [false, true] {
+        let mut request = body.clone();
+        request["stream"] = json!(stream);
+        let response = request_to_gateway(request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let (_, asked) = turns.recv().await.unwrap();
+        assert!(
+            asked["custom_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("a Quick decision card")
+        );
+
+        let (text, call) = read_question_response(&response, stream);
+        let shown = text["text"].as_str().unwrap();
+        assert!(shown.contains("可以继续推进。"));
+        assert!(shown.contains(MARKUP_EXAMPLE));
+        assert!(!shown.contains("1. 检查代码"));
+        assert_eq!(call["name"], "AskUserQuestion");
+        assert_eq!(
+            call["input"]["questions"],
+            json!([{
+                "question":"下一步怎么做？", "header":"选择 1", "multiSelect":false,
+                "options":[
+                    {"label":"检查代码","description":"梳理目录"},
+                    {"label":"开始设计","description":""}
+                ]
+            }])
+        );
+
+        let mut followup = body.clone();
+        followup["messages"] = json!([
+            user,
+            {"role":"assistant","content":[text, call]},
+            {"role":"user","content":[{
+                "type":"tool_result", "tool_use_id":call["id"], "content":DECISION_ANSWER
+            }]},
+        ]);
+        let reply: Value = request_to_gateway(followup)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (_, resumed) = turns.recv().await.unwrap();
+        let id = call["id"].as_str().unwrap();
+        assert_eq!(resumed["thread_id"], asked["thread_id"]);
+        assert_eq!(
+            resumed["text"],
+            format!("Tool result (call_id={id}, name=AskUserQuestion): {DECISION_ANSWER}")
+        );
+        assert_eq!(reply["content"][0]["text"], DECISION_CONTINUATION);
+        assert_eq!(reply["stop_reason"], "end_turn");
+    }
+
+    for request in [
+        {
+            let mut request = body.clone();
+            request["tool_choice"] = json!({"type":"none"});
+            request
+        },
+        {
+            let mut request = body.clone();
+            request["tools"][0]["input_schema"] = json!({"type":"object"});
+            request
+        },
+    ] {
+        let response: Value = request_to_gateway(request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        turns.recv().await.unwrap();
+        assert_eq!(response["stop_reason"], "end_turn");
+        assert!(
+            response["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("1. 检查代码")
+        );
+    }
+}
+
 #[tokio::test]
 async fn resumes_after_restart_fails_over_on_quota_and_stops_on_disconnect() {
     let dir = tempfile::tempdir().unwrap();
@@ -462,6 +742,13 @@ async fn resumes_after_restart_fails_over_on_quota_and_stops_on_disconnect() {
     assert_eq!(probe_turn["thinking_effort"], "off");
     assert_eq!(probe["content"][0]["text"], "fixture answer");
     check_desktop_tool_bridge(&client, &first, &mut turns).await;
+    check_quick_markup(&client, &first, &mut turns).await;
+    for (path, model) in [
+        ("/claude-desktop/v1/messages", "claude-opus-bridge"),
+        ("/v1/messages", "claude-sonnet-4-6"),
+    ] {
+        check_native_questions(&client, &first, &mut turns, path, model).await;
+    }
     request(
         &client,
         &first,

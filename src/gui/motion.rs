@@ -22,7 +22,7 @@ mod timeline;
 pub(super) use feedback::control_feedback;
 pub(super) use frame::{begin_frame, frame_time, request_frame};
 pub(super) use layout::layout;
-pub(super) use number::{rolling_count, rolling_number};
+pub(super) use number::{rolling_count, rolling_count_at, rolling_number};
 pub(super) use timeline::timeline;
 
 static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
@@ -352,12 +352,17 @@ pub(super) fn chart_heights<const N: usize, E: IntoElement + 'static>(
     targets: [f32; N],
     render: impl FnOnce([f32; N]) -> E + 'static,
 ) -> SpringElement<N> {
-    let mut element = spring_values(id, targets, SpringConfig::GENTLE, render);
-    element.initial = [0.0; N];
-    element.settle_at_scale(1.0)
+    spring_values(id, targets, SpringConfig::GENTLE, render)
+        .with_initial_values([0.0; N])
+        .settle_at_scale(1.0)
 }
 
 impl<const N: usize> SpringElement<N> {
+    pub(super) fn with_initial_values(mut self, initial: [f32; N]) -> Self {
+        self.initial = initial;
+        self
+    }
+
     pub(super) fn settle_at_scale(mut self, pixels_per_unit: f32) -> Self {
         self.pixel_scale = Some(pixels_per_unit);
         self

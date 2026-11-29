@@ -1,11 +1,13 @@
 //! 对话补全核心引擎：消息准备、64 KB 帧预算压缩与附件转存、线程复用、工具桥接流式转发及错误映射。
 
+mod reply;
+
 use crate::config::{
     AccountRecord, Settings, advanced_supported, map_model, normalize_thinking_effort,
 };
 use crate::messages::{
     InlineImage, is_system_message, language_note, last_user_text, prompt_blocks, system_text,
-    title_for, upstream_prompt_override, uuid_v4,
+    title_for, upstream_prompt_override, upstream_prompt_with_decision_cards, uuid_v4,
 };
 use crate::qbs::{self, SpentAllowance, UploadedAttachment};
 use crate::threads::{ThreadHistory, ThreadMatch, ThreadPrompt, ThreadStore, ToolAnchor, digest};
@@ -22,6 +24,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use parking_lot::Mutex;
 use regex::Regex;
+use reply::{ASK_USER_QUESTION, ReplyMarkup, supports_ask_user_question};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -318,6 +321,7 @@ pub struct PreparedTurn {
     pub parallel: bool,
     pub bridge: bool,
     pub bridge_allowed: HashSet<String>,
+    native_questions: bool,
     pub stream: bool,
     pub include_usage: bool,
     pub convo: Vec<Value>,
@@ -327,6 +331,14 @@ pub struct PreparedTurn {
 }
 
 impl PreparedTurn {
+    pub(crate) fn configure_native_questions(&mut self, body: &Value) {
+        self.native_questions =
+            self.bridge_allowed.contains(ASK_USER_QUESTION) && supports_ask_user_question(body);
+        if self.native_questions {
+            self.input.system_prompt = self.custom_prompt(&self.system, ToolDetail::Full);
+        }
+    }
+
     pub fn tools_prompt(&self, detail: ToolDetail) -> &str {
         self.tool_prompts
             .get(&detail)
@@ -339,7 +351,11 @@ impl PreparedTurn {
         if !system.is_empty() {
             parts.push(system.to_string());
         }
-        parts.push(upstream_prompt_override());
+        parts.push(if self.native_questions {
+            upstream_prompt_with_decision_cards()
+        } else {
+            upstream_prompt_override()
+        });
         let tp = self.tools_prompt(detail);
         if !tp.is_empty() {
             parts.push(tp.to_string());
@@ -449,6 +465,7 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         parallel,
         bridge,
         bridge_allowed,
+        native_questions: false,
         stream: obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         include_usage: obj
             .get("stream_options")
@@ -933,8 +950,11 @@ pub(crate) async fn run_turn_for_account(
                     }
                 }
             } else {
-                (res.text.clone(), Vec::new())
+                (res.text, Vec::new())
             };
+            let (text, question) =
+                ReplyMarkup::render(text, turn.native_questions && calls.is_empty());
+            calls.extend(question);
             if !turn.parallel && calls.len() > 1 {
                 calls.truncate(1);
             }
@@ -1002,11 +1022,12 @@ pub(crate) async fn run_turn_for_account(
             tokio::pin!(header_wait);
             let mut resized = false;
 
-            let (res, mut bridge, mut reply) = loop {
+            let (res, mut bridge, mut markup, mut reply) = loop {
                 let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
                 let mut bridge = turn_owned
                     .bridge
                     .then(|| BridgeStream::new(turn_owned.bridge_allowed.clone()));
+                let mut markup = ReplyMarkup::new(turn_owned.native_questions);
                 let mut reply = String::new();
                 let relay = async {
                     loop {
@@ -1030,6 +1051,10 @@ pub(crate) async fn run_turn_for_account(
                                     None => Some(text),
                                 };
                                 let Some(ready) = ready else { continue };
+                                let ready = markup.push(&ready);
+                                if ready.is_empty() {
+                                    continue;
+                                }
                                 reply.push_str(&ready);
                                 TurnEvent::Text(ready)
                             }
@@ -1059,10 +1084,10 @@ pub(crate) async fn run_turn_for_account(
                         .as_ref()
                         .is_err_and(|e| e.kind == UpstreamErrorKind::TooLarge)
                 {
-                    break (res, bridge, reply);
+                    break (res, bridge, markup, reply);
                 }
                 let Some(smaller) = smaller_frame_budget(&cfg_owned) else {
-                    break (res, bridge, reply);
+                    break (res, bridge, markup, reply);
                 };
 
                 let recomposed = {
@@ -1101,7 +1126,7 @@ pub(crate) async fn run_turn_for_account(
                     Err(mut e) => {
                         // The rejected turn was never replaced, so the thread remains reusable.
                         e.can_resume_thread = true;
-                        break (Err(e), bridge, reply);
+                        break (Err(e), bridge, markup, reply);
                     }
                 }
             };
@@ -1110,27 +1135,32 @@ pub(crate) async fn run_turn_for_account(
                 let parsed = bridge
                     .as_mut()
                     .map_or(Ok((None, Vec::new())), BridgeStream::finish);
-                match parsed {
-                    Err(reason) => Err(invalid_tool_call(reason, up_res.usage)),
-                    Ok((None, calls)) if reply.is_empty() && calls.is_empty() => {
-                        Err(UpstreamError::new(
-                            UpstreamErrorKind::Upstream,
-                            "upstream returned no text or tool calls",
-                            502,
-                        )
-                        .with_reported_usage(up_res.usage))
-                    }
-                    Ok((tail, calls)) => Ok((tail, calls, up_res.usage)),
+                let (tail, mut calls) = match parsed {
+                    Ok(reply) => reply,
+                    Err(reason) => return Err(invalid_tool_call(reason, up_res.usage)),
+                };
+                let mut tail = tail.map_or_else(String::new, |text| markup.push(&text));
+                let (remaining, question) = markup.finish(calls.is_empty());
+                tail.push_str(&remaining);
+                calls.extend(question);
+                if reply.is_empty() && tail.is_empty() && calls.is_empty() {
+                    return Err(UpstreamError::new(
+                        UpstreamErrorKind::Upstream,
+                        "upstream returned no text or tool calls",
+                        502,
+                    )
+                    .with_reported_usage(up_res.usage));
                 }
+                Ok((tail, calls, up_res.usage))
             });
             match result {
                 Ok((tail, mut calls, usage)) => {
                     if let Some(tx) = first_tx.take() {
                         let _ = tx.send(Ok(()));
                     }
-                    if let Some(text) = tail {
-                        reply.push_str(&text);
-                        let _ = out_tx.send(TurnEvent::Text(text));
+                    if !tail.is_empty() {
+                        reply.push_str(&tail);
+                        let _ = out_tx.send(TurnEvent::Text(tail));
                     }
                     if !turn_owned.parallel {
                         calls.truncate(1);
