@@ -571,14 +571,14 @@ impl BridgeApp {
     ) -> Div {
         let history = self.visible_quota_history.readings(&account.key);
         let windows = self.account_quota_windows(account);
+        let issue = Self::account_quota_issue(account);
         let status = if loading {
             Some(if windows.is_empty() {
                 "读取中"
             } else {
                 "刷新中"
             })
-        } else if !windows.is_empty() && (account.quota.is_none() || account.quota_error.is_some())
-        {
+        } else if !windows.is_empty() && (account.quota.is_none() || issue.is_some()) {
             Some("上次结果")
         } else {
             None
@@ -621,7 +621,7 @@ impl BridgeApp {
                 Self::quota_balance_skeleton(t, format!("quota-loading-{}-{index}", account.key))
             })))
         } else if windows.is_empty() {
-            let (label, color) = if account.quota_error.is_some() {
+            let (label, color) = if issue.is_some() {
                 ("额度读取失败", t.amber_text)
             } else {
                 ("暂无额度数据", t.text_muted)
@@ -630,7 +630,7 @@ impl BridgeApp {
                 SharedString::from(format!(
                     "quota-status-{}-{}",
                     account.key,
-                    u8::from(account.quota_error.is_some())
+                    u8::from(issue.is_some())
                 )),
                 motion::CONTENT_FADE_DURATION,
                 Self::quota_metric_frame()
@@ -640,8 +640,8 @@ impl BridgeApp {
                     .items_center()
                     .text_size(px(11.5))
                     .text_color(color)
-                    .when_some(account.quota_error.as_ref(), |el, error| {
-                        el.tooltip(Self::text_tooltip(t, error.clone()))
+                    .when_some(issue, |el, error| {
+                        el.tooltip(Self::text_tooltip(t, error.message()))
                     })
                     .child(label),
             ))
@@ -1603,9 +1603,13 @@ impl BridgeApp {
                     t.amber,
                 )
             }
-            AccountHealth::Expired { .. } => {
-                ("已过期".into(), t.red_text, t.red_soft, t.red_border, t.red)
-            }
+            AccountHealth::Expired { .. } => (
+                "需重新授权".into(),
+                t.red_text,
+                t.red_soft,
+                t.red_border,
+                t.red,
+            ),
             AccountHealth::Disabled => (
                 "已禁用".into(),
                 t.text_muted,

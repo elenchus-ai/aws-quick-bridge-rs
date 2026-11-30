@@ -47,6 +47,30 @@ impl OAuthError {
     }
 }
 
+fn token_renewal_rejected(status: u16, body: &str) -> bool {
+    match status {
+        400 => {
+            static REFUSED_RE: OnceLock<Regex> = OnceLock::new();
+            REFUSED_RE.get_or_init(|| {
+                Regex::new(r"(?i)invalid_(grant|client)|InvalidGrant|InvalidClient|UnauthorizedClient|unauthorized_client|ExpiredToken|expired").unwrap()
+            }).is_match(body)
+        }
+        401 => true,
+        403 => body.contains("not authorized to perform: sso-oauth:CreateTokenWithIAM"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_explicit_token_renewal_rejections_require_sign_in() {
+    assert!(token_renewal_rejected(400, r#"{"error":"invalid_grant"}"#));
+    assert!(token_renewal_rejected(401, "Unauthorized"));
+    assert!(!token_renewal_rejected(403, "Forbidden"));
+    assert!(!token_renewal_rejected(429, r#"{"error":"slow_down"}"#));
+    assert!(!token_renewal_rejected(503, "Service unavailable"));
+}
+
 pub fn is_device_id(val: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -553,21 +577,12 @@ pub(crate) async fn refresh_tokens(
     )
     .await;
 
-    static REFUSED_RE: OnceLock<Regex> = OnceLock::new();
-    let refused_re = REFUSED_RE.get_or_init(|| {
-        Regex::new(r"(?i)invalid_(grant|client)|InvalidGrant|InvalidClient|UnauthorizedClient|unauthorized_client|ExpiredToken|expired").unwrap()
-    });
-
     let raw = match res {
         Ok(v) => v,
-        Err(
-            ref e @ OAuthError::Http {
-                status, ref body, ..
-            },
-        ) if status == 401 || (status == 400 && refused_re.is_match(body)) => {
-            return Err(OAuthError::Expired(format!(
-                "Amazon Quick refused the sign-in; sign in again ({e})"
-            )));
+        Err(OAuthError::Http {
+            status, ref body, ..
+        }) if token_renewal_rejected(status, body) => {
+            return Err(OAuthError::Expired("账号续期被拒绝，请重新授权".into()));
         }
         Err(e) => return Err(e),
     };

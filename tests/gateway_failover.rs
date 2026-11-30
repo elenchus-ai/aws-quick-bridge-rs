@@ -3,6 +3,7 @@ mod quick;
 
 use aws_quick_bridge_rs::config::{AccountsFile, BridgeConfig, save_accounts, save_config};
 use aws_quick_bridge_rs::gateway::start_server;
+use aws_quick_bridge_rs::oauth::OAuthError;
 use aws_quick_bridge_rs::pool::{AccountHealth, AccountPool};
 use axum::{Json, Router, http::StatusCode, routing::post};
 use quick::{account, complete, receive, send};
@@ -125,8 +126,11 @@ async fn gateway_can_try_a_ninth_account_and_skips_revoked_credentials() {
                 attempts.fetch_add(1, Ordering::Relaxed);
                 async {
                     (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"error":"invalid_grant"})),
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "Context": null,
+                            "Message": "User: anonymous is not authorized to perform: sso-oauth:CreateTokenWithIAM on resource: arn:aws:sso::000000000000:oauthClient/ssoins-fixture/fixture-client"
+                        })),
                     )
                 }
             }),
@@ -146,16 +150,22 @@ async fn gateway_can_try_a_ninth_account_and_skips_revoked_credentials() {
     .unwrap();
     let pool = AccountPool::load().unwrap();
     let (first, queued) = tokio::join!(
-        pool.ensure_fresh(&revoked_key, false),
+        pool.refresh_quota(&revoked_key),
         pool.ensure_fresh(&revoked_key, false),
     );
-    assert!(first.is_err_and(|error| error.is_expired()));
-    assert!(queued.is_err_and(|error| error.is_expired()));
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let error = first.expect_err("quota requires a valid Quick access token");
     assert!(matches!(
         pool.snapshot().accounts[0].health,
         AccountHealth::Expired { .. }
     ));
+    assert!(
+        error
+            .downcast_ref::<OAuthError>()
+            .is_some_and(OAuthError::is_expired)
+    );
+    assert!(!error.to_string().contains("fixture-client"));
+    assert!(queued.is_err_and(|error| error.is_expired()));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 
     let gateway = start_server(pool, "127.0.0.1", 0).await.unwrap();
     let upstream = async {

@@ -1213,10 +1213,7 @@ impl AccountPool {
     }
 
     pub async fn refresh_quota(&self, account_key: &str) -> Result<UsageReport> {
-        let auth = self
-            .ensure_fresh(account_key, false)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let auth = self.ensure_fresh(account_key, false).await?;
         let cfg = self.settings();
         match qbs::usage(&auth, &cfg).await {
             Ok(report) => {

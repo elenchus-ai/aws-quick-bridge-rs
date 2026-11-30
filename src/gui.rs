@@ -454,6 +454,34 @@ enum PendingAction {
     Quit,
 }
 
+#[derive(Clone, Copy)]
+enum QuotaRefreshError {
+    Reauthorize,
+    Fetch,
+    SaveHistory,
+}
+
+impl QuotaRefreshError {
+    fn from_fetch(error: anyhow::Error) -> Self {
+        if error
+            .downcast_ref::<crate::oauth::OAuthError>()
+            .is_some_and(|error| error.is_expired())
+        {
+            Self::Reauthorize
+        } else {
+            Self::Fetch
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Reauthorize => "账号续期被拒绝，请重新授权",
+            Self::Fetch => "额度刷新失败，请稍后重试",
+            Self::SaveHistory => "额度已更新，保存历史失败",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct GuiShared {
     server_running: bool,
@@ -628,7 +656,7 @@ impl BridgeApp {
                 )
                 .await
                 {
-                    Self::push_toast_shared(&shared_init, &rev_init, format!("{error:#}"), true);
+                    Self::push_toast_shared(&shared_init, &rev_init, error.message(), true);
                 }
             });
         }
@@ -1022,16 +1050,18 @@ impl BridgeApp {
         pool: &AccountPool,
         history: &Arc<QuotaHistoryStore>,
         key: &str,
-    ) -> Result<()> {
-        let report = pool.refresh_quota(key).await?;
+    ) -> Result<(), QuotaRefreshError> {
+        let report = pool
+            .refresh_quota(key)
+            .await
+            .map_err(QuotaRefreshError::from_fetch)?;
         let at = Utc::now();
         let history = history.clone();
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || history.record(key, at, report))
             .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-            .context("额度已更新，保存历史失败")
+            .map_err(|_| QuotaRefreshError::SaveHistory)?
+            .map_err(|_| QuotaRefreshError::SaveHistory)
     }
 
     async fn refresh_quota_batch(
@@ -1040,10 +1070,12 @@ impl BridgeApp {
         shared: &Mutex<GuiShared>,
         rev: &AtomicU64,
         keys: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<(), QuotaRefreshError> {
         let mut result = Ok(());
         for key in keys {
-            if let Err(error) = Self::refresh_account_quota(pool, history, &key).await {
+            if let Err(error) = Self::refresh_account_quota(pool, history, &key).await
+                && !matches!(result, Err(QuotaRefreshError::Reauthorize))
+            {
                 result = Err(error);
             }
             shared.lock().quota_loading_keys.remove(&key);
@@ -1068,7 +1100,7 @@ impl BridgeApp {
         self.rt.spawn(async move {
             match Self::refresh_quota_batch(&pool, &history, &shared, &rev, keys).await {
                 Ok(()) => Self::push_toast_shared(&shared, &rev, "额度已刷新", false),
-                Err(error) => Self::push_toast_shared(&shared, &rev, format!("{error:#}"), true),
+                Err(error) => Self::push_toast_shared(&shared, &rev, error.message(), true),
             }
         });
     }
@@ -1093,7 +1125,7 @@ impl BridgeApp {
             }
             match res {
                 Ok(_) => Self::push_toast_shared(&shared, &rev, "额度已更新", false),
-                Err(error) => Self::push_toast_shared(&shared, &rev, format!("{error:#}"), true),
+                Err(error) => Self::push_toast_shared(&shared, &rev, error.message(), true),
             }
         });
     }
@@ -1202,7 +1234,7 @@ impl BridgeApp {
                 shared.lock().quota_loading_keys.remove(&key);
                 rev.fetch_add(1, Ordering::Release);
                 if let Err(error) = result {
-                    Self::push_toast_shared(&shared, &rev, format!("{error:#}"), true);
+                    Self::push_toast_shared(&shared, &rev, error.message(), true);
                 }
             }
         });
@@ -1464,6 +1496,17 @@ impl BridgeApp {
             .unwrap_or_default()
     }
 
+    fn account_quota_issue(account: &AccountSnapshot) -> Option<QuotaRefreshError> {
+        if matches!(account.health, AccountHealth::Expired { .. }) {
+            Some(QuotaRefreshError::Reauthorize)
+        } else {
+            account
+                .quota_error
+                .is_some()
+                .then_some(QuotaRefreshError::Fetch)
+        }
+    }
+
     fn lan_enabled(&self) -> bool {
         self.snapshot.config.host == "0.0.0.0"
     }
@@ -1717,6 +1760,25 @@ pub fn run_gui() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oauth::OAuthError;
+
+    #[test]
+    fn quota_toast_uses_short_messages_for_upstream_errors() {
+        let denied = OAuthError::Expired("fixture-client details".into());
+        let others = OAuthError::Http {
+            status: 403,
+            host: "oidc.example.test".into(),
+            body: "fixture raw response".into(),
+        };
+        assert_eq!(
+            QuotaRefreshError::from_fetch(denied.into()).message(),
+            "账号续期被拒绝，请重新授权"
+        );
+        assert_eq!(
+            QuotaRefreshError::from_fetch(others.into()).message(),
+            "额度刷新失败，请稍后重试"
+        );
+    }
 
     #[test]
     fn window_theme_follows_system_until_the_user_chooses_one() {

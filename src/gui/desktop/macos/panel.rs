@@ -418,10 +418,9 @@ impl MenuPanel {
             loading,
             t.blue_text,
         );
-        let has_stale_quota = !windows.is_empty()
-            && !loading
-            && (account.quota.is_none() || account.quota_error.is_some());
-        let failure = account.quota_error.clone();
+        let failure = BridgeApp::account_quota_issue(account);
+        let has_stale_quota =
+            !windows.is_empty() && !loading && (account.quota.is_none() || failure.is_some());
         let key = account.key.clone();
         let selected = self.selected_quota.as_ref() == Some(&key);
         let month = month
@@ -487,7 +486,7 @@ impl MenuPanel {
                     el.child(
                         label(t, "额度读取失败")
                             .id("menu-quota-failure")
-                            .tooltip(BridgeApp::text_tooltip(t, error)),
+                            .tooltip(BridgeApp::text_tooltip(t, error.message())),
                     )
                 })
             })
@@ -1189,11 +1188,8 @@ fn quota_detail(t: Theme, bridge: &BridgeApp, account: &AccountSnapshot) -> (Div
         details = details.child(
             div().py(px(12.0)).child(label(
                 t,
-                account
-                    .quota_error
-                    .as_deref()
-                    .unwrap_or("暂无额度数据")
-                    .to_owned(),
+                BridgeApp::account_quota_issue(account)
+                    .map_or("暂无额度数据", |error| error.message()),
             )),
         );
     } else {
