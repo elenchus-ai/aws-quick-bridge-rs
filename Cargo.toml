@@ -1,6 +1,6 @@
 [package]
 name = "aws-quick-bridge-rs"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 default-run = "aws-quick-bridge-rs"
 description = "Rust implementation of Amazon Quick (QuickWork) bridge with Magpie-style multi-account pool, Anthropic/OpenAI gateway, CC Switch integration, and GPUI desktop app."
@@ -63,7 +63,8 @@ objc2 = { version = "0.6.5", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "objc2-core-foundation", "NSAccessibility", "NSApplication", "NSButton",
     "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSPanel", "NSResponder", "NSRunningApplication",
-    "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace",
+    "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSVisualEffectView",
+    "NSWindow", "NSWorkspace",
 ], optional = true }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSValue"], optional = true }
 

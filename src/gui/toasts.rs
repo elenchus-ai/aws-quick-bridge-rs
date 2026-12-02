@@ -418,6 +418,14 @@ impl BridgeApp {
             .collect();
         let hovered = toasts.hovered_at.is_some();
         let expanded = hovered && layers.len() > 1;
+        let hover_area = div()
+            .id("toast-hover-area")
+            .absolute()
+            .inset_0()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_toasts_hovered(*hovered, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.set_toasts_hovered(true, cx)));
 
         div()
             .id("toast-stack")
@@ -425,10 +433,6 @@ impl BridgeApp {
             .top(top - SHADOW_PADDING)
             .right(right - SHADOW_PADDING)
             .w(width + SHADOW_PADDING * 2.0)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.set_toasts_hovered(*hovered, cx);
-            }))
-            .on_mouse_move(cx.listener(|this, _, _, cx| this.set_toasts_hovered(true, cx)))
             .when(hovered, |stack| {
                 let exit = cx.listener(|this, _: &MouseExitEvent, _, cx| {
                     this.set_toasts_hovered(false, cx);
@@ -486,6 +490,9 @@ impl BridgeApp {
                                         .overflow_hidden()
                                         .shadow_sm()
                                         .opacity(card_alpha)
+                                        .when(card_alpha > 0.0, |card| {
+                                            card.block_mouse_except_scroll()
+                                        })
                                         .when(body_alpha > 0.0, |card| {
                                             card.child(
                                                 div()
@@ -501,11 +508,18 @@ impl BridgeApp {
                     let content_height = content_height + SHADOW_PADDING * 2.0;
                     let height = content_height.min(available_height);
                     div()
-                        .id("toast-scroll")
+                        .relative()
                         .h(height)
                         .w_full()
-                        .when(content_height > height, |scroll| scroll.overflow_y_scroll())
-                        .child(div().relative().h(content_height).w_full().children(cards))
+                        .child(
+                            div()
+                                .id("toast-scroll")
+                                .size_full()
+                                .when(content_height > height, |scroll| scroll.overflow_y_scroll())
+                                .child(div().relative().h(content_height).w_full().children(cards)),
+                        )
+                        // 悬浮命中在卡片上方，通知拦截点击时仍能展开整个堆栈。
+                        .child(hover_area)
                 },
             ))
     }

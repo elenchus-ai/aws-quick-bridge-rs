@@ -3,9 +3,9 @@ mod panel;
 use crate::gui::{BridgeApp, Tab, motion};
 use block2::RcBlock;
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, DisplayId, Global, KeyBinding, Menu, MenuItem, Pixels,
-    Timer, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, actions, point, px, size,
+    App, AppContext, AsyncApp, Bounds, DisplayId, Global, Hsla, KeyBinding, Menu, MenuItem, Pixels,
+    Timer, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, actions, point, px, size,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
@@ -13,9 +13,11 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventType, NSImage,
-    NSPanel, NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSView, NSWindow, NSWindowAnimationBehavior, NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSEvent, NSEventMask,
+    NSEventType, NSImage, NSPanel, NSRunningApplication, NSScreen, NSSquareStatusItemLength,
+    NSStatusBar, NSStatusBarButton, NSStatusItem, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSData, NSNumber, NSPoint, NSRect, NSSize, NSString};
 use panel::{MenuPanel, PanelContent};
@@ -67,8 +69,15 @@ struct Drawer {
     overview: WindowHandle<MenuPanel>,
     detail: Option<DetailWindow>,
     placement: PanelPlacement,
-    restore_main: bool,
+    after_close: DrawerClose,
     _outside_clicks: OutsideClicks,
+}
+
+enum DrawerClose {
+    Dismiss,
+    RestoreMain {
+        frontmost: Option<Retained<NSRunningApplication>>,
+    },
 }
 
 struct DetailWindow {
@@ -146,7 +155,13 @@ pub(in crate::gui) fn configure_application(cx: &mut App) {
         ..Default::default()
     });
     cx.on_action(|_: &ShowWindow, cx| cx.defer(show_window));
-    cx.on_action(|_: &HideWindow, cx| cx.defer(hide_focused_window));
+    cx.on_action(|_: &HideWindow, cx| {
+        if let Some(focused) = MainThreadMarker::new()
+            .and_then(|mtm| NSApplication::sharedApplication(mtm).keyWindow())
+        {
+            cx.defer(move |cx| hide_focused_window(cx, &focused));
+        }
+    });
     cx.on_action(|_: &QuitApplication, cx| {
         let window = cx.global::<MacDesktop>().main_window;
         if let Some(window) = window
@@ -227,6 +242,47 @@ fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
     };
     // SAFETY: GPUI 的窗口在调用期间存活，AppKit 的窗口句柄指向其主线程 NSView。
     unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window()
+}
+
+pub(in crate::gui) fn install_window_backdrop(window: &Window) -> bool {
+    let Some(native) = native_window(window) else {
+        return false;
+    };
+    let Some(content) = native.contentView() else {
+        return false;
+    };
+    let backdrop = NSVisualEffectView::initWithFrame(
+        NSVisualEffectView::alloc(content.mtm()),
+        content.bounds(),
+    );
+    backdrop.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    backdrop.setMaterial(NSVisualEffectMaterial::Sidebar);
+    backdrop.setState(NSVisualEffectState::Active);
+    backdrop.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content.addSubview_positioned_relativeTo(&backdrop, NSWindowOrderingMode::Below, None);
+    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+    // 透明窗口的系统阴影会在圆角外画出一圈黑边。
+    native.setHasShadow(false);
+    true
+}
+
+pub(in crate::gui) fn window_backdrop_tint(
+    appearance: WindowAppearance,
+    background: Hsla,
+    darkness: f32,
+) -> Hsla {
+    if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency() {
+        return background;
+    }
+    let system_darkness = f32::from(matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    ));
+    // 应用内的主题与系统材质不同色时，用更实的底色保持文字清晰。
+    let opacity = 0.50 + 0.12 * darkness + 0.20 * (system_darkness - darkness).abs();
+    background.opacity(opacity)
 }
 
 fn drawer_native(cx: &mut App, handle: WindowHandle<MenuPanel>) -> Option<Retained<NSWindow>> {
@@ -406,7 +462,6 @@ fn create_panel(
         .main_window
         .context("找不到主窗口")?
         .entity(cx)?;
-    let focus = matches!(content, PanelContent::Overview);
     let handle = cx.open_window(
         WindowOptions {
             // GPUI 会在 open_window 返回前绘制首帧，此时窗口就需要在目标屏幕上。
@@ -434,10 +489,39 @@ fn create_panel(
     window.setHasShadow(false);
     window.setExcludedFromWindowsMenu(true);
     window.setFrame_display(frame, false);
-    if !focus && let Some(panel) = window.downcast_ref::<NSPanel>() {
+    if let Some(panel) = window.downcast_ref::<NSPanel>() {
         panel.setBecomesKeyOnlyIfNeeded(true);
     }
     Ok(handle)
+}
+
+fn present_overview(cx: &mut App, overview: WindowHandle<MenuPanel>) {
+    let Some(window) = drawer_native(cx, overview) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        if !cx
+            .update(|cx| {
+                overview
+                    .read(cx)
+                    .is_ok_and(|panel| panel.closing().is_none())
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let app = NSApplication::sharedApplication(window.mtm());
+        if app.isActive()
+            && app
+                .mainWindow()
+                .is_some_and(|main| main.isKeyWindow() && main.isOnActiveSpace())
+        {
+            window.makeKeyAndOrderFront(None);
+        } else {
+            window.orderFrontRegardless();
+        }
+    })
+    .detach();
 }
 
 fn toggle_drawer(cx: &mut App, pointer: NSPoint) {
@@ -452,12 +536,9 @@ fn toggle_drawer(cx: &mut App, pointer: NSPoint) {
             .unwrap_or(false);
         if reopened {
             if let Some(drawer) = cx.global_mut::<MacDesktop>().drawer.as_mut() {
-                drawer.restore_main = false;
+                drawer.after_close = DrawerClose::Dismiss;
             }
-            if let Some(window) = drawer_native(cx, overview) {
-                window.setIgnoresMouseEvents(false);
-            }
-            let _ = overview.update(cx, |_, window, _| window.activate_window());
+            present_overview(cx, overview);
             set_status_highlight(cx, true);
         } else {
             dismiss_drawer(cx);
@@ -476,10 +557,10 @@ fn toggle_drawer(cx: &mut App, pointer: NSPoint) {
                 overview,
                 detail: None,
                 placement,
-                restore_main: false,
+                after_close: DrawerClose::Dismiss,
                 _outside_clicks: outside_clicks,
             });
-            let _ = overview.update(cx, |_, window, _| window.activate_window());
+            present_overview(cx, overview);
             set_status_highlight(cx, true);
         }
         Err(error) => {
@@ -523,7 +604,6 @@ fn toggle_quota(cx: &mut App, account_key: String) {
             detail.account_key = account_key.clone();
         }
         if let Some(window) = drawer_native(cx, handle) {
-            window.setIgnoresMouseEvents(false);
             window.orderFrontRegardless();
         }
         select_quota_tile(cx, overview, Some(account_key));
@@ -577,12 +657,13 @@ fn dismiss_quota(cx: &mut App) -> bool {
 }
 
 fn dismiss_drawer(cx: &mut App) {
-    if let Some(overview) = cx
-        .global::<MacDesktop>()
-        .drawer
-        .as_ref()
-        .map(|drawer| drawer.overview)
-    {
+    close_drawer(cx, DrawerClose::Dismiss);
+}
+
+fn close_drawer(cx: &mut App, after_close: DrawerClose) {
+    if let Some(drawer) = cx.global_mut::<MacDesktop>().drawer.as_mut() {
+        drawer.after_close = after_close;
+        let overview = drawer.overview;
         dismiss_quota(cx);
         begin_close(cx, overview);
         set_status_highlight(cx, false);
@@ -596,9 +677,6 @@ fn begin_close(cx: &mut App, handle: WindowHandle<MenuPanel>) -> bool {
         .unwrap_or(false)
     {
         return false;
-    }
-    if let Some(window) = drawer_native(cx, handle) {
-        window.setIgnoresMouseEvents(true);
     }
     cx.spawn(async move |cx| {
         Timer::after(motion::EXIT_DURATION).await;
@@ -618,11 +696,11 @@ fn begin_close(cx: &mut App, handle: WindowHandle<MenuPanel>) -> bool {
 
 fn finish_close(cx: &mut App, handle: WindowHandle<MenuPanel>) {
     let desktop = cx.global_mut::<MacDesktop>();
-    let mut restore_main = false;
+    let mut after_close = DrawerClose::Dismiss;
     if let Some(drawer) = desktop.drawer.as_mut() {
         if drawer.overview == handle {
             if let Some(drawer) = desktop.drawer.take() {
-                restore_main = drawer.restore_main;
+                after_close = drawer.after_close;
                 if let Some(detail) = drawer.detail {
                     remove_window(cx, detail.handle);
                 }
@@ -636,7 +714,9 @@ fn finish_close(cx: &mut App, handle: WindowHandle<MenuPanel>) {
         }
     }
     remove_window(cx, handle);
-    if restore_main {
+    if let DrawerClose::RestoreMain { frontmost } = after_close
+        && frontmost == NSWorkspace::sharedWorkspace().frontmostApplication()
+    {
         restore_main_window(cx);
     }
 }
@@ -648,17 +728,23 @@ fn remove_window(cx: &mut App, handle: WindowHandle<MenuPanel>) {
     let _ = handle.update(cx, |_, window, _| window.remove_window());
 }
 
-fn hide_focused_window(cx: &mut App) {
+fn hide_focused_window(cx: &mut App, focused: &NSWindow) {
+    if !focused.isKeyWindow() || !focused.isOnActiveSpace() {
+        return;
+    }
     let desktop = cx.global::<MacDesktop>();
     let main = desktop.main_window;
     let panels: Vec<_> = desktop.drawer.iter().flat_map(Drawer::windows).collect();
-    if panels
-        .into_iter()
-        .any(|handle| drawer_native(cx, handle).is_some_and(|window| window.isKeyWindow()))
-    {
+    if panels.into_iter().any(|handle| {
+        drawer_native(cx, handle).is_some_and(|window| std::ptr::eq(window.as_ref(), focused))
+    }) {
         dismiss_drawer(cx);
     } else if let Some(main) = main {
-        let _ = main.update(cx, |_, window, cx| hide_window(window, cx));
+        let _ = main.update(cx, |_, window, cx| {
+            if native_window(window).is_some_and(|window| std::ptr::eq(window.as_ref(), focused)) {
+                hide_window(window, cx);
+            }
+        });
     }
 }
 
@@ -689,10 +775,12 @@ pub(in crate::gui) fn show_window(cx: &mut App) {
     {
         let overview = drawer.overview;
         if overview.read(cx).is_ok() {
-            if let Some(drawer) = cx.global_mut::<MacDesktop>().drawer.as_mut() {
-                drawer.restore_main = true;
-            }
-            dismiss_drawer(cx);
+            close_drawer(
+                cx,
+                DrawerClose::RestoreMain {
+                    frontmost: NSWorkspace::sharedWorkspace().frontmostApplication(),
+                },
+            );
             return;
         }
     }

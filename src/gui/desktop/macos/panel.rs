@@ -721,6 +721,10 @@ impl Render for MenuPanel {
                 cx.stop_propagation();
             }))
             .child(animated)
+            // 退场动画仍绘制窗口。遮住控件的命中，避免把点击交给后面的应用。
+            .when(exiting, |panel| {
+                panel.child(div().absolute().inset_0().occlude())
+            })
     }
 }
 

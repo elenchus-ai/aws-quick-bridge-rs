@@ -3423,12 +3423,20 @@ impl Render for BridgeApp {
             el.max_w(PAGE_CONTENT_MAX_WIDTH).mx_auto()
         });
 
+        let window_background = t.bg_window;
+        #[cfg(target_os = "macos")]
+        let window_background = if self.has_window_backdrop {
+            super::desktop::window_backdrop_tint(window.appearance(), window_background, darkness)
+        } else {
+            window_background
+        };
+
         div()
             .id("quick-bridge-app")
             .relative()
             .flex()
             .size_full()
-            .bg(t.bg_window)
+            .bg(window_background)
             .font(ui_font())
             .text_color(t.text_primary)
             .child(Self::gateway_glow(

@@ -7,7 +7,8 @@ pub(super) mod claude_link;
 mod macos;
 #[cfg(target_os = "macos")]
 pub(super) use macos::{
-    configure_application, prefers_reduced_motion, set_main_window, show_window,
+    configure_application, install_window_backdrop, prefers_reduced_motion, set_main_window,
+    show_window, window_backdrop_tint,
 };
 
 #[cfg(target_os = "windows")]

@@ -532,6 +532,8 @@ impl GuiShared {
 struct BridgeApp {
     focus: FocusHandle,
     keyboard_focus: bool,
+    #[cfg(target_os = "macos")]
+    has_window_backdrop: bool,
     rt: Arc<tokio::runtime::Runtime>,
     pool: Arc<AccountPool>,
     server: Arc<Mutex<Option<RunningServer>>>,
@@ -595,6 +597,8 @@ impl BridgeApp {
     ) -> Self {
         let snapshot = pool.snapshot();
         let dark_mode = effective_dark_mode(&snapshot.config, window.appearance());
+        #[cfg(target_os = "macos")]
+        let has_window_backdrop = desktop::install_window_backdrop(window);
         #[cfg(target_os = "windows")]
         {
             let darkness = f32::from(dark_mode);
@@ -768,6 +772,8 @@ impl BridgeApp {
         Self {
             focus: cx.focus_handle(),
             keyboard_focus: false,
+            #[cfg(target_os = "macos")]
+            has_window_backdrop,
             rt,
             pool,
             server,
