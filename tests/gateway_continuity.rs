@@ -141,24 +141,45 @@ async fn quick_turn(
                 )
                 .await;
             } else if text.starts_with(DESKTOP_PROMPT) {
-                let payload = format!(
-                    "_call>{{“name”:“Bash”,“arguments”:{{“command”:“{}”}}}}</client_tool_call>",
-                    DESKTOP_COMMAND.replace('\\', "\\\\")
-                );
-                for delta in ["Reading the document. ", "<client_tool", &payload] {
+                let payload = json!({"status":"need_tool","calls":[
+                    {"name":"Bash","input":{"command":DESKTOP_COMMAND}}
+                ]});
+                let tail = format!("json\n{payload}\n```");
+                for delta in ["Reading the document.\n\n", "``", "`", &tail] {
                     send(&mut ws, "text_delta", json!({"text":delta})).await;
                 }
             } else if text == WRITE_PROMPT {
                 let payload = json!({
-                    "name":"client_Write_2",
-                    "arguments":{"file_path":WRITE_PATH,"content":WRITE_CONTENT},
+                    "status":"need_tool","calls":[{
+                        "name":"client_Write_2",
+                        "input":{"file_path":WRITE_PATH,"content":WRITE_CONTENT},
+                    }],
                 });
-                let tail = format!("_call>{payload}</client_tool_call>");
-                for delta in ["<client_tool", &tail] {
+                let tail = format!("json\n{payload}\n```");
+                for delta in ["```", &tail] {
                     send(&mut ws, "text_delta", json!({"text":delta})).await;
                 }
-            } else if text.starts_with("Tool result") && text.contains(WRITE_RESULT) {
-                send(&mut ws, "text_delta", json!({"text":WRITE_RESULT})).await;
+            } else if text.starts_with("Local client tool output") && text.contains(WRITE_RESULT) {
+                let content = if text.contains("different content fixture") {
+                    "A different local document"
+                } else {
+                    WRITE_CONTENT
+                };
+                let retry = json!({"status":"need_tool","calls":[{
+                    "name":"client_Write_2","input":{"file_path":WRITE_PATH,"content":content},
+                }]});
+                send(
+                    &mut ws,
+                    "text_delta",
+                    json!({"text":"The previous result was a pasted transcript. Writing now.\n\n"}),
+                )
+                .await;
+                send(
+                    &mut ws,
+                    "text_delta",
+                    json!({"text":format!("```json\n{retry}\n```")}),
+                )
+                .await;
             } else if text == QUICK_WRITE_PROMPT {
                 let tool = json!({
                     "tool_id":"quick-write", "tool_name":"Write",
@@ -172,25 +193,27 @@ async fn quick_turn(
                     json!({"text":"Quick workspace file written"}),
                 )
                 .await;
-            } else if text.starts_with("Tool result") && text.contains(DESKTOP_STDOUT) {
+            } else if text.starts_with("Local client tool output") && text.contains(DESKTOP_STDOUT)
+            {
                 send(&mut ws, "text_delta", json!({"text": DESKTOP_STDOUT})).await;
-            } else if text.starts_with("Tool result") && text.contains(DECISION_ANSWER) {
+            } else if text.starts_with("Local client tool output") && text.contains(DECISION_ANSWER)
+            {
                 send(&mut ws, "text_delta", json!({"text":DECISION_CONTINUATION})).await;
             } else if text.starts_with("blocked Desktop tool") {
                 send(&mut ws, "text_delta", json!({
-                    "text":r#"<client_tool_call>{"name":"private_tool","arguments":{}}</client_tool_call>"#
+                    "text":"```json\n{\"status\":\"need_tool\",\"calls\":[{\"name\":\"private_tool\",\"input\":{}}]}\n```"
                 })).await;
             } else if text.starts_with("invalid Desktop tool") {
                 send(
                     &mut ws,
                     "text_delta",
-                    json!({"text":"Checking the document. "}),
+                    json!({"text":"Checking the document.\n\n"}),
                 )
                 .await;
                 send(
                     &mut ws,
                     "text_delta",
-                    json!({"text":"<client_tool_call>{invalid}</client_tool_call>"}),
+                    json!({"text":"```json\n{\"status\":\"need_tool\",invalid}\n```"}),
                 )
                 .await;
             } else if text == MARKUP_PROMPT || text == QUESTIONLESS_PROMPT {
@@ -304,7 +327,7 @@ async fn check_desktop_tool_bridge(
             .text()
             .await
             .unwrap();
-        assert!(!response.contains("<client_tool_call>"));
+        assert!(!response.contains("need_tool"));
         assert!(response.contains("Reading the document."));
         let tool_id = if stream {
             let events: Vec<Value> = response
@@ -345,7 +368,8 @@ async fn check_desktop_tool_bridge(
         assert!(preferences.contains("The client is using the Code tab in Claude Desktop."));
         assert!(preferences.contains("Platform: win32"));
         assert!(preferences.contains("Use the workspace tools for the document."));
-        assert!(preferences.contains("<client_tool_protocol>"));
+        assert!(preferences.contains(r#""status":"need_tool""#));
+        assert!(!preferences.contains("<client_tool_call>"));
         assert!(preferences.contains("command -v uv"));
         assert!(preferences.contains("uv run --no-project python -X utf8 -"));
         assert!(preferences.contains("quoted here-document"));
@@ -358,7 +382,7 @@ async fn check_desktop_tool_bridge(
             json!([
                 {"role":"user","content":DESKTOP_PROMPT},
                 {"role":"assistant","content":[
-                    {"type":"text","text":"Reading the document. "},
+                    {"type":"text","text":"Reading the document."},
                     {"type":"tool_use","id":tool_id,"name":"Bash","input":{"command":DESKTOP_COMMAND}}
                 ]},
                 {"role":"user","content":[
@@ -381,7 +405,7 @@ async fn check_desktop_tool_bridge(
         assert_eq!(resumed["thread_id"], sent["thread_id"]);
         assert_eq!(
             resumed["text"],
-            format!("Tool result (call_id={tool_id}, name=Bash): {DESKTOP_STDOUT}")
+            format!("Local client tool output (call_id={tool_id}, name=Bash): {DESKTOP_STDOUT}")
         );
         assert!(resumed["custom_prompt"].is_null());
     }
@@ -417,7 +441,7 @@ async fn check_desktop_tool_bridge(
     assert!(invalid.contains("Checking the document."));
     assert!(invalid.contains("event: error"));
     assert!(invalid.contains("invalid tool call data"));
-    assert!(!invalid.contains("<client_tool_call>"));
+    assert!(!invalid.contains("need_tool"));
     assert!(!invalid.contains("event: message_stop"));
 }
 
@@ -444,12 +468,25 @@ async fn check_desktop_write(
         )
     };
     let args = json!({"file_path":WRITE_PATH,"content":WRITE_CONTENT});
+    let encoded_path = serde_json::to_string(WRITE_PATH).unwrap();
     let messages = json!([{"role":"user","content":WRITE_PROMPT}]);
 
-    for (stream, choice) in [
-        (false, json!({"type":"auto"})),
-        (true, json!({"type":"tool","name":"Write"})),
-    ] {
+    for (stream, result, is_error) in [false, true].into_iter().flat_map(|stream| {
+        [
+            (stream, WRITE_RESULT, false),
+            (stream, WRITE_RESULT, true),
+            (
+                stream,
+                "Local HTML fixture written - different content fixture",
+                false,
+            ),
+        ]
+    }) {
+        let choice = if stream {
+            json!({"type":"tool","name":"Write"})
+        } else {
+            json!({"type":"auto"})
+        };
         let response = send_messages(messages.clone(), stream, &choice)
             .send()
             .await
@@ -458,7 +495,7 @@ async fn check_desktop_write(
             .unwrap();
         let (_, sent) = turns.recv().await.unwrap();
         let prompt = sent["custom_prompt"].as_str().unwrap();
-        if stream {
+        let call = if stream {
             assert!(prompt.contains(r#"You must call the tool "client_Write_2"."#));
             let response = response.text().await.unwrap();
             assert!(!response.contains("client_Write_2"));
@@ -482,6 +519,10 @@ async fn check_desktop_write(
                     .iter()
                     .any(|e| e["delta"]["stop_reason"] == "tool_use")
             );
+            json!({
+                "type":"tool_use", "id":call["content_block"]["id"],
+                "name":"Write", "input":args
+            })
         } else {
             let response: Value = response.json().await.unwrap();
             let call = &response["content"][0];
@@ -489,40 +530,62 @@ async fn check_desktop_write(
             assert_eq!(call["name"], "Write");
             assert_eq!(call["input"], args);
             assert_eq!(response["stop_reason"], "tool_use");
-            let id = &call["id"];
             assert!(prompt.contains(r#""name": "client_Write_2""#));
             assert!(prompt.contains(r#""name": "client_write""#));
             assert!(!prompt.contains(r#""name": "Write""#));
+            call.clone()
+        };
+        let id = &call["id"];
 
-            let followup: Value = send_messages(
-                json!([
-                    {"role":"user","content":WRITE_PROMPT},
-                    {"role":"assistant","content":[call]},
-                    {"role":"user","content":[
-                        {"type":"tool_result","tool_use_id":id,"content":WRITE_RESULT}
-                    ]}
-                ]),
-                false,
-                &choice,
-            )
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-            assert_eq!(followup["content"][0]["text"], WRITE_RESULT);
-            let (_, resumed) = turns.recv().await.unwrap();
-            assert_eq!(resumed["thread_id"], sent["thread_id"]);
-            assert_eq!(
-                resumed["text"],
-                format!(
-                    "Tool result (call_id={}, name=Write): {WRITE_RESULT}",
-                    id.as_str().unwrap()
-                )
-            );
+        let followup = send_messages(
+            json!([
+                {"role":"user","content":WRITE_PROMPT},
+                {"role":"assistant","content":[call]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":id,"is_error":is_error,
+                     "content":[{"type":"text","text":result}]}
+                ]}
+            ]),
+            stream,
+            &json!({"type":"auto"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+        let (_, resumed) = turns.recv().await.unwrap();
+        assert_eq!(resumed["thread_id"], sent["thread_id"]);
+        let outgoing = resumed["text"].as_str().unwrap();
+        assert!(outgoing.starts_with(&format!(
+            "Local client tool output (call_id={}, name=client_Write_2): ",
+            id.as_str().unwrap()
+        )));
+        let receipt_prompt = resumed["custom_prompt"].as_str().unwrap_or_default();
+        if is_error {
+            assert!(outgoing.contains("Error: "));
+            assert!(!receipt_prompt.contains("successful client Write results"));
+        } else {
+            assert!(receipt_prompt.contains("successful client Write results"));
+            assert!(receipt_prompt.contains(r#""tool":"client_Write_2""#));
+            assert!(receipt_prompt.contains(r#""status":"succeeded""#));
+            assert!(receipt_prompt.contains(id.as_str().unwrap()));
+        }
+        if result == WRITE_RESULT && !is_error {
+            assert!(followup.contains("The local write succeeded."));
+            assert!(followup.contains(encoded_path.trim_matches('"')));
+            assert!(!followup.contains("tool_use"));
+            assert!(!followup.contains("pasted transcript"));
+        } else {
+            assert!(followup.contains("tool_use"));
+            assert!(followup.contains(if is_error {
+                "视频原型"
+            } else {
+                "A different local document"
+            }));
         }
     }
 
@@ -802,7 +865,9 @@ async fn check_native_questions(
         assert_eq!(resumed["thread_id"], asked["thread_id"]);
         assert_eq!(
             resumed["text"],
-            format!("Tool result (call_id={id}, name=AskUserQuestion): {DECISION_ANSWER}")
+            format!(
+                "Local client tool output (call_id={id}, name=AskUserQuestion): {DECISION_ANSWER}"
+            )
         );
         assert_eq!(reply["content"][0]["text"], DECISION_CONTINUATION);
         assert_eq!(reply["stop_reason"], "end_turn");

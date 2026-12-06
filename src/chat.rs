@@ -7,7 +7,8 @@ use crate::config::{
 };
 use crate::messages::{
     InlineImage, is_system_message, language_note, last_user_text, prompt_blocks, system_text,
-    title_for, upstream_prompt_override, upstream_prompt_with_decision_cards, uuid_v4,
+    title_for, upstream_prompt_override, upstream_prompt_with_decision_cards, user_language,
+    uuid_v4,
 };
 use crate::qbs::{self, SpentAllowance, UploadedAttachment};
 use crate::threads::{ThreadHistory, ThreadMatch, ThreadPrompt, ThreadStore, ToolAnchor, digest};
@@ -27,7 +28,7 @@ use regex::Regex;
 use reply::{ASK_USER_QUESTION, ReplyMarkup, supports_ask_user_question};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -314,6 +315,59 @@ pub fn failure_from_error(err: &UpstreamError, spent: Option<&SpentAllowance>) -
     }
 }
 
+struct CompletedWrite {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+fn completed_writes(convo: &[Value]) -> Vec<CompletedWrite> {
+    let Some(index) = convo.iter().rposition(|message| message["role"] != "tool") else {
+        return Vec::new();
+    };
+    let assistant = &convo[index];
+    if assistant["role"] != "assistant" {
+        return Vec::new();
+    }
+    let Some(calls) = assistant["tool_calls"].as_array() else {
+        return Vec::new();
+    };
+    let successful_ids: HashSet<_> = convo[index + 1..]
+        .iter()
+        .filter(|result| result["is_error"].as_bool() == Some(false))
+        .filter_map(|result| result["tool_call_id"].as_str())
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        })
+        .collect();
+    calls
+        .iter()
+        .filter_map(|call| {
+            let id = call["id"]
+                .as_str()
+                .filter(|id| successful_ids.contains(id))?;
+            let function = &call["function"];
+            let name = function["name"]
+                .as_str()
+                .filter(|name| name.eq_ignore_ascii_case("write"))?;
+            let arguments: Value = serde_json::from_str(function["arguments"].as_str()?).ok()?;
+            arguments["file_path"]
+                .as_str()
+                .filter(|path| !path.is_empty())?;
+            arguments["content"].as_str()?;
+            Some(CompletedWrite {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            })
+        })
+        .collect()
+}
+
 pub struct PreparedTurn {
     pub id: String,
     pub created: i64,
@@ -321,7 +375,8 @@ pub struct PreparedTurn {
     pub parallel: bool,
     pub bridge: bool,
     pub bridge_allowed: HashSet<String>,
-    write_tool_names: HashMap<String, String>,
+    write_tool_aliases: BTreeMap<String, String>,
+    completed_writes: Vec<CompletedWrite>,
     native_questions: bool,
     pub stream: bool,
     pub include_usage: bool,
@@ -334,10 +389,71 @@ pub struct PreparedTurn {
 impl PreparedTurn {
     fn restore_write_tool_names(&self, calls: &mut [ToolCallReply]) {
         for call in calls {
-            if let Some(name) = self.write_tool_names.get(&call.name) {
+            if let Some((name, _)) = self
+                .write_tool_aliases
+                .iter()
+                .find(|(_, alias)| **alias == call.name)
+            {
                 call.name.clone_from(name);
             }
         }
+    }
+
+    fn write_receipt_prompt(&self) -> Option<String> {
+        if self.completed_writes.is_empty() {
+            return None;
+        }
+        let receipts: Vec<_> = self
+            .completed_writes
+            .iter()
+            .map(|write| {
+                let alias = self
+                    .write_tool_aliases
+                    .get(&write.name)
+                    .unwrap_or(&write.name);
+                json!({
+                    "call_id": write.id, "tool": alias, "client_name": write.name,
+                    "status": "succeeded",
+                })
+            })
+            .collect();
+        Some(format!(
+            "Quick Bridge received these successful client Write results for the current tool continuation: {}. Treat them as execution receipts and continue the task. If the requested write is complete, report its path from the tool result or its matching call arguments and finish.",
+            json!(receipts)
+        ))
+    }
+
+    fn omit_completed_writes(&self, calls: &mut Vec<ToolCallReply>) -> Option<String> {
+        if self.completed_writes.is_empty() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        calls.retain(|call| {
+            if call.name.eq_ignore_ascii_case("write")
+                && let Ok(args) = serde_json::from_str::<Value>(&call.arguments)
+                && let Some(write) = self
+                    .completed_writes
+                    .iter()
+                    .find(|write| write.name == call.name && write.arguments == args)
+                && let Some(path) = write.arguments["file_path"].as_str()
+            {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+                return false;
+            }
+            true
+        });
+        if !calls.is_empty() || paths.is_empty() {
+            return None;
+        }
+        let status = match user_language(&self.convo) {
+            "Chinese" => "本机文件已写入。",
+            "Japanese" => "ローカルファイルへの書き込みが完了しました。",
+            "Korean" => "로컬 파일에 쓰기를 완료했습니다.",
+            _ => "The local write succeeded.",
+        };
+        Some(format!("{status}\n\n{}", paths.join("\n")))
     }
 
     pub(crate) fn configure_native_questions(&mut self, body: &Value) {
@@ -365,6 +481,11 @@ impl PreparedTurn {
         } else {
             upstream_prompt_override()
         });
+        // The incoming text field is a user message upstream. Put receipt provenance
+        // in the bridge prompt so it is distinct from any quoted transcript.
+        if let Some(receipts) = self.write_receipt_prompt() {
+            parts.push(receipts);
+        }
         let tp = self.tools_prompt(detail);
         if !tp.is_empty() {
             parts.push(tp.to_string());
@@ -393,7 +514,6 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
     if convo.is_empty() {
         bail!("messages must not be empty");
     }
-    let prompt = prompt_blocks(&messages, None, None)?.join("\n\n");
     let tools_slice = obj
         .get("tools")
         .and_then(Value::as_array)
@@ -404,7 +524,8 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         .map(Vec::as_slice);
     let mut defs = tool_definitions(tools_slice, funcs_slice);
     let mut bridge_allowed: HashSet<_> = defs.iter().map(|def| def.name.clone()).collect();
-    let mut write_aliases = client_write_aliases(&bridge_allowed);
+    let write_tool_aliases = client_write_aliases(&bridge_allowed);
+    let mut write_aliases = write_tool_aliases.clone();
     let choice = parse_tool_choice(obj.get("tool_choice").or_else(|| obj.get("function_call")));
     match choice.mode.as_str() {
         "none" => bridge_allowed.clear(),
@@ -418,10 +539,6 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
     }
     defs.retain(|def| bridge_allowed.contains(&def.name));
     write_aliases.retain(|name, _| bridge_allowed.contains(name));
-    let write_tool_names = write_aliases
-        .iter()
-        .map(|(name, alias)| (alias.clone(), name.clone()))
-        .collect();
     bridge_allowed.extend(write_aliases.values().cloned());
     for def in &mut defs {
         if let Some(alias) = write_aliases.get(&def.name) {
@@ -453,34 +570,26 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         obj.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         &cfg.default_model,
     );
-    let custom_full = {
-        let mut parts = Vec::new();
-        if !system.is_empty() {
-            parts.push(system.clone());
-        }
-        parts.push(upstream_prompt_override());
-        let tp = tool_prompts
-            .get(&ToolDetail::Full)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if !tp.is_empty() {
-            parts.push(tp.to_string());
-        }
-        parts.join("\n\n")
-    };
     let web_search = obj
         .get("web_search_enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(cfg.web_search);
+    let completed_writes = if matches!(choice.mode.as_str(), "auto" | "none") {
+        completed_writes(&convo)
+    } else {
+        Vec::new()
+    };
+    let prompt = prompt_blocks(&messages, None, None, &write_tool_aliases)?.join("\n\n");
 
-    Ok(PreparedTurn {
+    let mut turn = PreparedTurn {
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
         created: chrono::Utc::now().timestamp(),
         model: model.clone(),
         parallel,
         bridge,
         bridge_allowed,
-        write_tool_names,
+        write_tool_aliases,
+        completed_writes,
         native_questions: false,
         stream: obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         include_usage: obj
@@ -496,13 +605,15 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
             model,
             thread_id: String::new(),
             title: title_for(&last_user_text(&messages)),
-            system_prompt: custom_full,
+            system_prompt: String::new(),
             thinking_effort: thinking_effort(body, &cfg.thinking_effort),
             web_search,
             resume: false,
             attachments: Vec::new(),
         },
-    })
+    };
+    turn.input.system_prompt = turn.custom_prompt(&turn.system, ToolDetail::Full);
+    Ok(turn)
 }
 
 fn middle_cut(text: &str, keep_chars: usize) -> String {
@@ -630,6 +741,7 @@ async fn compose(
         } else {
             None
         },
+        &turn.write_tool_aliases,
     )
     .map_err(|e| UpstreamError::new(UpstreamErrorKind::Upstream, e.to_string(), 400))?;
 
@@ -969,6 +1081,7 @@ pub(crate) async fn run_turn_for_account(
                 (res.text, Vec::new())
             };
             turn.restore_write_tool_names(&mut calls);
+            let text = turn.omit_completed_writes(&mut calls).unwrap_or(text);
             let (text, question) =
                 ReplyMarkup::render(text, turn.native_questions && calls.is_empty());
             calls.extend(question);
@@ -1029,6 +1142,11 @@ pub(crate) async fn run_turn_for_account(
 
         tokio::spawn(async move {
             let mut first_tx = Some(first_tx);
+            // Hold prose that may announce a repeated write until the tool calls are known.
+            let defer_text = turn_owned
+                .completed_writes
+                .iter()
+                .any(|write| turn_owned.bridge_allowed.contains(&write.name));
             let header_wait = async {
                 if header_wait_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(header_wait_ms)).await;
@@ -1080,7 +1198,9 @@ pub(crate) async fn run_turn_for_account(
                         if let Some(tx) = first_tx.take() {
                             let _ = tx.send(Ok(()));
                         }
-                        let _ = out_tx.send(visible);
+                        if !defer_text || !matches!(visible, TurnEvent::Text(_)) {
+                            let _ = out_tx.send(visible);
+                        }
                     }
                 };
                 let (res, ()) = tokio::join!(
@@ -1157,10 +1277,16 @@ pub(crate) async fn run_turn_for_account(
                     Err(reason) => return Err(invalid_tool_call(reason, up_res.usage)),
                 };
                 turn_owned.restore_write_tool_names(&mut calls);
+                let replacement = turn_owned.omit_completed_writes(&mut calls);
                 let mut tail = tail.map_or_else(String::new, |text| markup.push(&text));
-                let (remaining, question) = markup.finish(calls.is_empty());
+                let (remaining, question) =
+                    markup.finish(calls.is_empty() && replacement.is_none());
                 tail.push_str(&remaining);
                 calls.extend(question);
+                if let Some(confirmation) = replacement {
+                    reply.clear();
+                    tail = confirmation;
+                }
                 if reply.is_empty() && tail.is_empty() && calls.is_empty() {
                     return Err(UpstreamError::new(
                         UpstreamErrorKind::Upstream,
@@ -1176,8 +1302,10 @@ pub(crate) async fn run_turn_for_account(
                     if let Some(tx) = first_tx.take() {
                         let _ = tx.send(Ok(()));
                     }
-                    if !tail.is_empty() {
-                        reply.push_str(&tail);
+                    reply.push_str(&tail);
+                    if defer_text && !reply.is_empty() {
+                        let _ = out_tx.send(TurnEvent::Text(reply.clone()));
+                    } else if !tail.is_empty() {
                         let _ = out_tx.send(TurnEvent::Text(tail));
                     }
                     if !turn_owned.parallel {

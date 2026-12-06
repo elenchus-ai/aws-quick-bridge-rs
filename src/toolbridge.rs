@@ -1,8 +1,10 @@
-//! 客户端工具文本协议桥接（`<client_tool_call>...</client_tool_call>`）。
+//! 客户端工具 JSON 协议桥接。
 
 use crate::messages::{argument_string, call_id};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 pub const TOOL_OPEN: &str = "<client_tool_call>";
 pub const TOOL_CLOSE: &str = "</client_tool_call>";
@@ -23,6 +25,11 @@ pub const TOOL_DETAILS: &[ToolDetail] = &[
 ];
 
 const NAMES_MAX: usize = 12_000;
+const TEXT_MARKERS: &[&str] = &[TOOL_OPEN, "```", "~~~"];
+static MARKDOWN_FENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[\t ]*(`{3,}|~{3,})[\t ]*([^\r\n]*)(?:\r?\n|$)").unwrap());
+static TOOL_REQUEST_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*\{\s*["“”]status["“”]\s*:\s*["“”]need_tool["“”]"#).unwrap());
 
 #[derive(Debug, Clone)]
 pub struct ToolDef {
@@ -324,18 +331,20 @@ pub(crate) fn build_tool_bridge_prompt(
         return String::new();
     }
     let mut lines = vec![
-        "<client_tool_protocol>".to_string(),
-        "The client provides the following tools.".to_string(),
+        "Response format for the local client".to_string(),
+        "The local client executes these tools and returns their output in the conversation.".to_string(),
         listing(defs, detail),
         String::new(),
-        "Use the listed client tools for files and commands in the client's environment. Use Amazon Quick tools for resources in Quick, such as Quick attachments.".to_string(),
-        "Emit one standalone plain-text marker per client tool call using the following format.".to_string(),
-        r#"<client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>"#.to_string(),
-        r#"Encode arguments as valid JSON. Escape double quotes (\"), backslashes (\\), and line breaks (\n) inside string values."#.to_string(),
+        "Use the listed client tools for the client's files and commands. Use Amazon Quick tools for resources in Quick, such as Quick attachments.".to_string(),
+        "When the client needs to run a tool, return one JSON code block and no accompanying prose:".to_string(),
+        "```json".to_string(),
+        r#"{"status":"need_tool","calls":[{"name":"TOOL_NAME","input":{}}]}"#.to_string(),
+        "```".to_string(),
+        r#"Use an input object matching each tool's parameters. Encode quotes (\"), backslashes (\\), and line breaks (\n) in strings as valid JSON."#.to_string(),
     ];
     for (name, alias) in write_aliases {
         lines.push(format!(
-            "For local file writes, emit a client tool call for {alias}, which runs the client's {name} tool. Quick's own Write and file_write operate in the Quick workspace."
+            "For local file writes, use {alias}. The client executes it as {name}, so prior calls and their tool results can show the name {name}. Match results to calls by ID and continue from the reported outcome. An already successful write needs no identical repeat. Quick's own Write and file_write operate in the Quick workspace."
         ));
     }
     if defs.iter().any(|def| def.name.eq_ignore_ascii_case("bash")) {
@@ -345,7 +354,7 @@ pub(crate) fn build_tool_bridge_prompt(
         ]);
     }
     lines.push(
-        "The client runs the tool and returns the result. Continue from that result. When the user asks for verbatim tool output, return it verbatim and omit routine tool narration.".to_string(),
+        "Client tool output in the conversation is the application's execution result. Match it to the call by ID and continue from the reported outcome. If you have what you need, finish in plain text or Markdown. When the user asks for verbatim tool output, return it verbatim and omit routine tool narration.".to_string(),
     );
     if choice.mode == "function" && !choice.name.is_empty() {
         let name = write_aliases.get(&choice.name).unwrap_or(&choice.name);
@@ -360,7 +369,6 @@ pub(crate) fn build_tool_bridge_prompt(
     if !parallel {
         lines.push("Call at most one tool per turn.".to_string());
     }
-    lines.push("</client_tool_protocol>".to_string());
     lines.join("\n")
 }
 
@@ -681,26 +689,21 @@ fn repair_json_payload(raw: &str) -> String {
     out
 }
 
-fn parse_envelopes(payload: &str) -> Vec<Value> {
+fn parse_json(payload: &str) -> Option<Value> {
     let text = payload.trim();
     if text.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let val = match serde_json::from_str::<Value>(text) {
-        Ok(v) => v,
-        Err(_) => {
-            // 严格解析失败时回退到容错修复解析，防止未转义引号等导致原始标签泄漏为纯文本。
-            let repaired = repair_json_payload(text);
-            let Ok(v) = serde_json::from_str::<Value>(&repaired) else {
-                return Vec::new();
-            };
-            v
-        }
-    };
-    match val {
-        Value::Array(arr) => arr,
-        Value::Object(ref obj) => {
-            if let Some(Value::Array(tcs)) = obj.get("tool_calls")
+    serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(&repair_json_payload(text)))
+        .ok()
+}
+
+fn parse_envelopes(payload: &str) -> Vec<Value> {
+    match parse_json(payload) {
+        Some(Value::Array(arr)) => arr,
+        Some(val @ Value::Object(_)) => {
+            if let Some(Value::Array(tcs)) = val.get("tool_calls")
                 && !tcs.is_empty()
             {
                 return tcs.clone();
@@ -714,6 +717,7 @@ fn parse_envelopes(payload: &str) -> Vec<Value> {
 fn replies_from(
     envelopes: Vec<Value>,
     allowed: &HashSet<String>,
+    input_key: &str,
 ) -> Result<Vec<ToolCallReply>, ToolCallError> {
     if envelopes.is_empty() {
         return Err(ToolCallError::Invalid);
@@ -729,7 +733,7 @@ fn replies_from(
             if !allowed.contains(name) {
                 return Err(ToolCallError::Unavailable);
             }
-            let supplied = env.get("arguments");
+            let supplied = env.get(input_key);
             let valid_arguments = match supplied {
                 None | Some(Value::Null | Value::Object(_)) => true,
                 Some(Value::String(s)) => {
@@ -748,6 +752,72 @@ fn replies_from(
             })
         })
         .collect()
+}
+
+fn json_tool_request(
+    payload: &str,
+    allowed: &HashSet<String>,
+) -> Option<Result<Vec<ToolCallReply>, ToolCallError>> {
+    let Some(mut value) = parse_json(payload) else {
+        return TOOL_REQUEST_PREFIX
+            .is_match(payload)
+            .then_some(Err(ToolCallError::Invalid));
+    };
+    if value["status"] != "need_tool" {
+        return None;
+    }
+    let Value::Array(calls) = value["calls"].take() else {
+        return Some(Err(ToolCallError::Invalid));
+    };
+    if calls.iter().any(|call| !call["input"].is_object()) {
+        return Some(Err(ToolCallError::Invalid));
+    }
+    Some(replies_from(calls, allowed, "input"))
+}
+
+fn extract_json_tool_calls(
+    text: &str,
+    allowed: &HashSet<String>,
+) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
+    let mut fence = None;
+    let mut clean = String::new();
+    let mut replies = Vec::new();
+    let mut copied = 0;
+    for markers in MARKDOWN_FENCE.captures_iter(text) {
+        let span = markers.get(0).unwrap();
+        let ticks = markers.get(1).unwrap().as_str();
+        let info = markers[2].trim();
+        match fence {
+            None => {
+                fence = Some((
+                    span.start(),
+                    span.end(),
+                    ticks,
+                    info.eq_ignore_ascii_case("json"),
+                ))
+            }
+            Some((start, body, opening, json)) if info.is_empty() && ticks.starts_with(opening) => {
+                if json && let Some(calls) = json_tool_request(&text[body..span.start()], allowed) {
+                    replies.extend(calls?);
+                    clean.push_str(&text[copied..start]);
+                    copied = span.end();
+                }
+                fence = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, body, _, true)) = fence
+        && (TOOL_REQUEST_PREFIX.is_match(&text[body..])
+            || parse_json(&text[body..]).is_some_and(|value| value["status"] == "need_tool"))
+    {
+        return Err(ToolCallError::Incomplete);
+    }
+    clean.push_str(&text[copied..]);
+    if !replies.is_empty() {
+        clean = clean.trim().to_owned();
+    }
+    Ok((clean, replies))
 }
 
 fn extract_tool_calls(
@@ -780,7 +850,7 @@ fn extract_tool_calls(
         {
             envelopes.push(value);
         }
-        replies.extend(replies_from(envelopes, allowed)?);
+        replies.extend(replies_from(envelopes, allowed, "arguments")?);
         rest = &rest[end + TOOL_CLOSE.len()..];
     }
     if replies.is_empty() {
@@ -806,15 +876,38 @@ fn extract_bare_tool_call(text: &str, allowed: &HashSet<String>) -> Option<Vec<T
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return None;
     }
-    replies_from(parse_envelopes(trimmed), allowed).ok()
+    let calls = parse_envelopes(trimmed);
+    if calls.iter().any(|call| call.get("arguments").is_none()) {
+        return None;
+    }
+    replies_from(calls, allowed, "arguments").ok()
 }
 
 pub fn parse_client_tool_calls(
     text: &str,
     allowed: &HashSet<String>,
 ) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
-    let (clean, replies) = extract_tool_calls(text, allowed)?;
+    parse_tool_reply(text, allowed, true)
+}
+
+fn parse_tool_reply(
+    text: &str,
+    allowed: &HashSet<String>,
+    allow_bare: bool,
+) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
+    if allow_bare
+        && text.trim_start().starts_with('{')
+        && let Some(calls) = json_tool_request(text, allowed)
+    {
+        return Ok((String::new(), calls?));
+    }
+    let (clean, replies) = extract_json_tool_calls(text, allowed)?;
+    if !replies.is_empty() {
+        return Ok((clean, replies));
+    }
+    let (clean, replies) = extract_tool_calls(&clean, allowed)?;
     if replies.is_empty()
+        && allow_bare
         && let Some(calls) = extract_bare_tool_call(text, allowed)
     {
         return Ok((String::new(), calls));
@@ -829,12 +922,13 @@ enum BridgeMode {
     Held,
 }
 
-/// 流式转发助手文本，同时暂存可能是 `<client_tool_call>` 工具调用的前缀片段。
+/// 流式转发助手文本，同时暂存可能包含工具请求的片段。
 pub struct BridgeStream {
     allowed: HashSet<String>,
     mode: BridgeMode,
     pending: String,
     emitted: bool,
+    line_start: bool,
 }
 
 impl BridgeStream {
@@ -844,6 +938,7 @@ impl BridgeStream {
             mode: BridgeMode::Start,
             pending: String::new(),
             emitted: false,
+            line_start: true,
         }
     }
 
@@ -860,29 +955,43 @@ impl BridgeStream {
             if lead.is_empty() {
                 return None;
             }
-            if !self.allowed.is_empty() && lead.starts_with(['{', '[', '`']) {
+            if lead.starts_with('{') || (!self.allowed.is_empty() && lead.starts_with(['[', '`'])) {
                 self.mode = BridgeMode::Held;
                 return None;
             }
             self.mode = BridgeMode::Text;
         }
-        if let Some(at) = self.pending.find(TOOL_OPEN) {
+        let at = TEXT_MARKERS
+            .iter()
+            .filter_map(|marker| {
+                self.pending.match_indices(marker).find_map(|(at, _)| {
+                    if *marker == TOOL_OPEN {
+                        return Some(at);
+                    }
+                    let before = &self.pending[..at];
+                    let at_line_start = before.rsplit_once('\n').map_or_else(
+                        || self.line_start && before.trim().is_empty(),
+                        |(_, last)| last.trim().is_empty(),
+                    );
+                    at_line_start.then_some(at)
+                })
+            })
+            .min();
+        if let Some(at) = at {
             let before = self.pending[..at].to_string();
             self.pending = self.pending[at..].to_string();
             self.mode = BridgeMode::Held;
             return self.emit_chunk(&before);
         }
-        // 保留尾部可能匹配 TOOL_OPEN（ASCII）前缀的片段，避免截断起始标签。
-        let open_bytes = TOOL_OPEN.as_bytes();
-        let pend_bytes = self.pending.as_bytes();
-        let max_k = (open_bytes.len() - 1).min(pend_bytes.len());
-        let mut keep = 0usize;
-        for n in (1..=max_k).rev() {
-            if open_bytes[..n] == pend_bytes[pend_bytes.len() - n..] {
-                keep = n;
-                break;
-            }
-        }
+        let keep = TEXT_MARKERS
+            .iter()
+            .filter_map(|marker| {
+                (1..marker.len())
+                    .rev()
+                    .find(|n| self.pending.ends_with(&marker[..*n]))
+            })
+            .max()
+            .unwrap_or(0);
         let split_at = self.pending.len() - keep;
         if split_at == 0 || !self.pending.is_char_boundary(split_at) {
             return None;
@@ -900,17 +1009,17 @@ impl BridgeStream {
             self.pending = format!("{text}{}", self.pending);
             return None;
         }
+        self.line_start = text.rsplit_once('\n').map_or_else(
+            || self.line_start && text.trim().is_empty(),
+            |(_, last)| last.trim().is_empty(),
+        );
         self.emitted = true;
         Some(text.to_string())
     }
 
     pub fn finish(&mut self) -> Result<(Option<String>, Vec<ToolCallReply>), ToolCallError> {
         let rest = std::mem::take(&mut self.pending);
-        let (text, replies) = if self.emitted {
-            extract_tool_calls(&rest, &self.allowed)
-        } else {
-            parse_client_tool_calls(&rest, &self.allowed)
-        }?;
+        let (text, replies) = parse_tool_reply(&rest, &self.allowed, !self.emitted)?;
         let tail = if !text.trim().is_empty() || (self.emitted && replies.is_empty()) {
             self.emit_chunk(&text)
         } else {
@@ -923,6 +1032,68 @@ impl BridgeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_stream_keeps_markdown_and_decodes_write_input() {
+        let allowed = ["client_Write".into(), "Read".into()].into();
+        let ordinary =
+            "Example\n\n```json\n{\"status\":\"ok\",\"file_path\":\"example.html\"}\n```";
+        let input = json!({"file_path":r"C:\测试\页.html","content":"<h1>中文</h1>\n```\n"});
+        let request = json!({"status":"need_tool","calls":[
+            {"name":"client_Write","input":input},
+            {"name":"Read","input":{"file_path":"report.txt"}}
+        ]});
+        let mut bridge = BridgeStream::new(allowed);
+        assert_eq!(bridge.push("Example\n\n").as_deref(), Some("Example\n\n"));
+        assert!(bridge.push("``").is_none());
+        assert!(
+            bridge
+                .push(&format!("{}\n\n``", &ordinary["Example\n\n``".len()..]))
+                .is_none()
+        );
+        assert!(bridge.push(&format!("`json\n{request}\n``")).is_none());
+        assert!(bridge.push("`").is_none());
+        let (tail, calls) = bridge.finish().unwrap();
+        assert_eq!(tail.as_deref(), Some(&ordinary["Example\n\n".len()..]));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "client_Write");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].arguments).unwrap(),
+            input
+        );
+        assert_eq!(calls[1].name, "Read");
+    }
+
+    #[test]
+    fn json_requests_require_complete_allowed_calls() {
+        let allowed = ["Read".into()].into();
+        let bare = r#"{"status":"need_tool","calls":[{"name":"Read","input":{}}]}"#;
+        assert_eq!(parse_client_tool_calls(bare, &allowed).unwrap().1.len(), 1);
+        assert!(matches!(
+            parse_client_tool_calls(bare, &HashSet::new()),
+            Err(ToolCallError::Unavailable)
+        ));
+        let mut stream = BridgeStream::new(HashSet::new());
+        assert!(stream.push(&bare[..1]).is_none());
+        assert!(stream.push(&bare[1..]).is_none());
+        assert!(matches!(stream.finish(), Err(ToolCallError::Unavailable)));
+        assert!(matches!(
+            parse_client_tool_calls(&format!("```json\n{bare}"), &allowed),
+            Err(ToolCallError::Incomplete)
+        ));
+        let sample = format!("Example code\n\n````md\n```json\n{bare}\n```\n````");
+        assert_eq!(
+            parse_client_tool_calls(&sample, &allowed).unwrap(),
+            (sample, vec![])
+        );
+        assert!(matches!(
+            parse_client_tool_calls(
+                r#"{"status":"need_tool","calls":[{"name":"Read","input":"missing object"}]}"#,
+                &allowed
+            ),
+            Err(ToolCallError::Invalid)
+        ));
+    }
 
     #[test]
     fn compact_prompt_keeps_required_fields_inside_arrays() {

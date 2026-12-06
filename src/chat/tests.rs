@@ -374,7 +374,7 @@ async fn active_reply_can_finish_after_large_tool_result() {
     )
     .await;
     assert_eq!(input.attachments.len(), 1);
-    let expected = format!("Tool result (call_id=read-1, name=Read): {content}");
+    let expected = format!("Local client tool output (call_id=read-1, name=Read): {content}");
     assert_eq!(input.attachments[0].size, expected.len());
     assert_eq!(
         input.attachments[0].content_sha256,

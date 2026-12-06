@@ -2,8 +2,8 @@
 
 use anyhow::{Result, bail};
 use regex::Regex;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -162,6 +162,7 @@ pub fn prompt_blocks(
     messages: &[Value],
     all: Option<&[Value]>,
     mut images: Option<&mut Vec<InlineImage>>,
+    tool_aliases: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
     if messages.is_empty() {
         bail!("messages must not be empty");
@@ -217,6 +218,7 @@ pub fn prompt_blocks(
                     blocks.push(format!("Assistant: {content}"));
                 }
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    let mut calls = Vec::with_capacity(tcs.len());
                     for tc in tcs {
                         let id = tc
                             .get("id")
@@ -233,9 +235,15 @@ pub fn prompt_blocks(
                             .unwrap_or("unknown");
                         let args =
                             argument_string(tc.get("function").and_then(|f| f.get("arguments")));
+                        let input: Value =
+                            serde_json::from_str(&args).unwrap_or(Value::String(args));
+                        let name = tool_aliases.get(name).map_or(name, String::as_str);
+                        calls.push(json!({"id": id, "name": name, "input": input}));
+                    }
+                    if !calls.is_empty() {
+                        let payload = json!({"status":"need_tool", "calls":calls});
                         blocks.push(format!(
-                            "Assistant tool call (id={id}, name={name}): {}",
-                            args.trim()
+                            "Assistant previously requested client tools:\n```json\n{payload}\n```"
                         ));
                     }
                 }
@@ -277,6 +285,7 @@ pub fn prompt_blocks(
                     meta.push(format!("call_id={id}"));
                 }
                 if !name.is_empty() {
+                    let name = tool_aliases.get(&name).unwrap_or(&name);
                     meta.push(format!("name={name}"));
                 }
                 let meta_str = if meta.is_empty() {
@@ -289,7 +298,7 @@ pub fn prompt_blocks(
                 } else {
                     "(empty)"
                 };
-                blocks.push(format!("Tool result{meta_str}: {body}"));
+                blocks.push(format!("Local client tool output{meta_str}: {body}"));
             }
             "function" => {
                 let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -528,14 +537,17 @@ mod tests {
     #[test]
     fn test_prompt_blocks_single_and_multi() {
         let single = vec![json!({"role": "user", "content": "hello"})];
-        assert_eq!(prompt_blocks(&single, None, None).unwrap(), vec!["hello"]);
+        assert_eq!(
+            prompt_blocks(&single, None, None, &BTreeMap::new()).unwrap(),
+            vec!["hello"]
+        );
 
         let multi = vec![
             json!({"role": "user", "content": "hi"}),
             json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "function": {"name": "read", "arguments": "{\"p\":\"a\"}"}}]}),
             json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
         ];
-        let blocks = prompt_blocks(&multi, None, None).unwrap();
+        let blocks = prompt_blocks(&multi, None, None, &BTreeMap::new()).unwrap();
         assert_eq!(blocks.len(), 3);
         assert!(blocks[2].contains("call_id=c1, name=read"));
     }

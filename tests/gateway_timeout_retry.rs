@@ -370,7 +370,8 @@ async fn desktop_retries_large_tool_result_on_original_thread_only_after_confirm
             resume,
             "resume only the confirmed, matching retry"
         );
-        let expected = format!("Tool result (call_id={call_id}, name=Read): {document}");
+        let expected =
+            format!("Local client tool output (call_id={call_id}, name=Read): {document}");
         let uploaded = uploads.lock().unwrap();
         assert_eq!(uploaded[0].as_ref(), expected.as_bytes());
         for frame in [&first, &second] {

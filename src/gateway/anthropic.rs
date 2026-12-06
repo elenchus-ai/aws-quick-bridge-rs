@@ -171,6 +171,7 @@ fn convert_messages(list: &[Value]) -> Vec<Value> {
                     "role": "tool",
                     "tool_call_id": b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or(""),
                     "content": result_text(b),
+                    "is_error": b["is_error"].as_bool().unwrap_or(false),
                 }));
             }
         }
