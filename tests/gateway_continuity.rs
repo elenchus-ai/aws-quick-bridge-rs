@@ -26,6 +26,11 @@ for label, count in counts.items():
     print(label, count, sep='\t')
 PY"#;
 const DESKTOP_STDOUT: &str = "Today's count\n“示例”\t2\n";
+const WRITE_PROMPT: &str = "Save the HTML fixture to the user's local Windows folder";
+const WRITE_PATH: &str = r"C:\Users\Example\输出\视频原型.html";
+const WRITE_CONTENT: &str = "<h1 title=\"示例\">视频原型</h1>\n";
+const WRITE_RESULT: &str = "Local HTML fixture written";
+const QUICK_WRITE_PROMPT: &str = "Save the HTML fixture in the Quick workspace";
 const MARKUP_PROMPT: &str = "展示下一步选项";
 const QUESTIONLESS_PROMPT: &str = "展示只有选项的决策卡";
 const MARKUP_EXAMPLE: &str = "<decision question='例子'><option>保留示例</option></decision>";
@@ -143,6 +148,30 @@ async fn quick_turn(
                 for delta in ["Reading the document. ", "<client_tool", &payload] {
                     send(&mut ws, "text_delta", json!({"text":delta})).await;
                 }
+            } else if text == WRITE_PROMPT {
+                let payload = json!({
+                    "name":"client_Write_2",
+                    "arguments":{"file_path":WRITE_PATH,"content":WRITE_CONTENT},
+                });
+                let tail = format!("_call>{payload}</client_tool_call>");
+                for delta in ["<client_tool", &tail] {
+                    send(&mut ws, "text_delta", json!({"text":delta})).await;
+                }
+            } else if text.starts_with("Tool result") && text.contains(WRITE_RESULT) {
+                send(&mut ws, "text_delta", json!({"text":WRITE_RESULT})).await;
+            } else if text == QUICK_WRITE_PROMPT {
+                let tool = json!({
+                    "tool_id":"quick-write", "tool_name":"Write",
+                    "arguments":{"file_path":"artifacts/example.html","content":WRITE_CONTENT}
+                });
+                send(&mut ws, "tool_start", tool.clone()).await;
+                send(&mut ws, "tool_arguments", tool).await;
+                send(
+                    &mut ws,
+                    "text_delta",
+                    json!({"text":"Quick workspace file written"}),
+                )
+                .await;
             } else if text.starts_with("Tool result") && text.contains(DESKTOP_STDOUT) {
                 send(&mut ws, "text_delta", json!({"text": DESKTOP_STDOUT})).await;
             } else if text.starts_with("Tool result") && text.contains(DECISION_ANSWER) {
@@ -390,6 +419,149 @@ async fn check_desktop_tool_bridge(
     assert!(invalid.contains("invalid tool call data"));
     assert!(!invalid.contains("<client_tool_call>"));
     assert!(!invalid.contains("event: message_stop"));
+}
+
+async fn check_desktop_write(
+    client: &reqwest::Client,
+    gateway: &RunningServer,
+    turns: &mut mpsc::UnboundedReceiver<(String, Value)>,
+) {
+    let tools = json!([
+        {"name":"Write","defer_loading":true,"input_schema":{
+            "type":"object","required":["file_path","content"],
+            "properties":{"file_path":{"type":"string"},"content":{"type":"string"}}
+        }},
+        {"name":"client_write","input_schema":{"type":"object"}}
+    ]);
+    let send_messages = |messages, stream, choice: &Value| {
+        desktop_request(
+            client,
+            gateway,
+            json!({
+                "model":"claude-opus-bridge", "max_tokens":128, "stream":stream,
+                "messages":messages, "tools":tools, "tool_choice":choice
+            }),
+        )
+    };
+    let args = json!({"file_path":WRITE_PATH,"content":WRITE_CONTENT});
+    let messages = json!([{"role":"user","content":WRITE_PROMPT}]);
+
+    for (stream, choice) in [
+        (false, json!({"type":"auto"})),
+        (true, json!({"type":"tool","name":"Write"})),
+    ] {
+        let response = send_messages(messages.clone(), stream, &choice)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let (_, sent) = turns.recv().await.unwrap();
+        let prompt = sent["custom_prompt"].as_str().unwrap();
+        if stream {
+            assert!(prompt.contains(r#"You must call the tool "client_Write_2"."#));
+            let response = response.text().await.unwrap();
+            assert!(!response.contains("client_Write_2"));
+            let events: Vec<Value> = response
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            let call = events
+                .iter()
+                .find(|e| e["content_block"]["type"] == "tool_use")
+                .unwrap();
+            assert_eq!(call["content_block"]["name"], "Write");
+            let input = events
+                .iter()
+                .find_map(|event| event["delta"]["partial_json"].as_str())
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(input).unwrap(), args);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["delta"]["stop_reason"] == "tool_use")
+            );
+        } else {
+            let response: Value = response.json().await.unwrap();
+            let call = &response["content"][0];
+            assert_eq!(call["type"], "tool_use");
+            assert_eq!(call["name"], "Write");
+            assert_eq!(call["input"], args);
+            assert_eq!(response["stop_reason"], "tool_use");
+            let id = &call["id"];
+            assert!(prompt.contains(r#""name": "client_Write_2""#));
+            assert!(prompt.contains(r#""name": "client_write""#));
+            assert!(!prompt.contains(r#""name": "Write""#));
+
+            let followup: Value = send_messages(
+                json!([
+                    {"role":"user","content":WRITE_PROMPT},
+                    {"role":"assistant","content":[call]},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":id,"content":WRITE_RESULT}
+                    ]}
+                ]),
+                false,
+                &choice,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(followup["content"][0]["text"], WRITE_RESULT);
+            let (_, resumed) = turns.recv().await.unwrap();
+            assert_eq!(resumed["thread_id"], sent["thread_id"]);
+            assert_eq!(
+                resumed["text"],
+                format!(
+                    "Tool result (call_id={}, name=Write): {WRITE_RESULT}",
+                    id.as_str().unwrap()
+                )
+            );
+        }
+    }
+
+    for choice in [
+        json!({"type":"none"}),
+        json!({"type":"tool","name":"client_write"}),
+    ] {
+        let response = send_messages(messages.clone(), false, &choice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let (_, sent) = turns.recv().await.unwrap();
+        let prompt = sent["custom_prompt"].as_str().unwrap();
+        assert!(prompt.contains("Do not substitute a Quick workspace file"));
+        assert!(!prompt.contains("client_Write_2"));
+    }
+
+    let response = desktop_request(
+        client,
+        gateway,
+        json!({
+            "model":"claude-opus-bridge", "max_tokens":128, "stream":true,
+            "messages":[{"role":"user","content":QUICK_WRITE_PROMPT}], "tools":tools,
+            "thinking":{"type":"adaptive"}
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    turns.recv().await.unwrap();
+    assert!(response.contains("[Quick: Write]"));
+    assert!(response.contains("Quick workspace file written"));
+    assert!(!response.contains("tool_use"));
 }
 
 fn desktop_request(
@@ -749,6 +921,7 @@ async fn resumes_after_restart_fails_over_on_quota_and_stops_on_disconnect() {
     assert_eq!(probe_turn["thinking_effort"], "off");
     assert_eq!(probe["content"][0]["text"], "fixture answer");
     check_desktop_tool_bridge(&client, &first, &mut turns).await;
+    check_desktop_write(&client, &first, &mut turns).await;
     check_quick_markup(&client, &first, &mut turns).await;
     for (path, model) in [
         ("/claude-desktop/v1/messages", "claude-opus-bridge"),

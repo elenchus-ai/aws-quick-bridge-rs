@@ -13,7 +13,7 @@ use crate::qbs::{self, SpentAllowance, UploadedAttachment};
 use crate::threads::{ThreadHistory, ThreadMatch, ThreadPrompt, ThreadStore, ToolAnchor, digest};
 use crate::toolbridge::{
     BridgeStream, TOOL_DETAILS, ToolCallError, ToolCallReply, ToolDetail, build_tool_bridge_prompt,
-    parse_client_tool_calls, parse_tool_choice, requested_tool_names,
+    client_write_aliases, parse_client_tool_calls, parse_tool_choice, tool_definitions,
 };
 use crate::upstream::{
     ContextUsage, TurnInput, UpstreamError, UpstreamErrorKind, UpstreamEvent, UpstreamSession,
@@ -321,6 +321,7 @@ pub struct PreparedTurn {
     pub parallel: bool,
     pub bridge: bool,
     pub bridge_allowed: HashSet<String>,
+    write_tool_names: HashMap<String, String>,
     native_questions: bool,
     pub stream: bool,
     pub include_usage: bool,
@@ -331,6 +332,14 @@ pub struct PreparedTurn {
 }
 
 impl PreparedTurn {
+    fn restore_write_tool_names(&self, calls: &mut [ToolCallReply]) {
+        for call in calls {
+            if let Some(name) = self.write_tool_names.get(&call.name) {
+                call.name.clone_from(name);
+            }
+        }
+    }
+
     pub(crate) fn configure_native_questions(&mut self, body: &Value) {
         self.native_questions =
             self.bridge_allowed.contains(ASK_USER_QUESTION) && supports_ask_user_question(body);
@@ -385,7 +394,17 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         bail!("messages must not be empty");
     }
     let prompt = prompt_blocks(&messages, None, None)?.join("\n\n");
-    let mut bridge_allowed = requested_tool_names(body);
+    let tools_slice = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let funcs_slice = obj
+        .get("functions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let mut defs = tool_definitions(tools_slice, funcs_slice);
+    let mut bridge_allowed: HashSet<_> = defs.iter().map(|def| def.name.clone()).collect();
+    let mut write_aliases = client_write_aliases(&bridge_allowed);
     let choice = parse_tool_choice(obj.get("tool_choice").or_else(|| obj.get("function_call")));
     match choice.mode.as_str() {
         "none" => bridge_allowed.clear(),
@@ -397,30 +416,26 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         }
         _ => {}
     }
+    defs.retain(|def| bridge_allowed.contains(&def.name));
+    write_aliases.retain(|name, _| bridge_allowed.contains(name));
+    let write_tool_names = write_aliases
+        .iter()
+        .map(|(name, alias)| (alias.clone(), name.clone()))
+        .collect();
+    bridge_allowed.extend(write_aliases.values().cloned());
+    for def in &mut defs {
+        if let Some(alias) = write_aliases.get(&def.name) {
+            def.name.clone_from(alias);
+        }
+    }
     let parallel = obj
         .get("parallel_tool_calls")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     let language = language_note(&convo);
-    let tools_slice = obj
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .map(|v| v.as_slice());
-    let funcs_slice = obj
-        .get("functions")
-        .and_then(|v| v.as_array())
-        .map(|v| v.as_slice());
-
     let mut tool_prompts = HashMap::new();
     for &detail in TOOL_DETAILS {
-        let base = build_tool_bridge_prompt(
-            tools_slice,
-            funcs_slice,
-            &choice.mode,
-            &choice.name,
-            parallel,
-            detail,
-        );
+        let base = build_tool_bridge_prompt(&defs, &choice, &write_aliases, parallel, detail);
         let full = if !base.is_empty() && !language.is_empty() {
             format!("{base}\n\n{language}")
         } else {
@@ -465,6 +480,7 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         parallel,
         bridge,
         bridge_allowed,
+        write_tool_names,
         native_questions: false,
         stream: obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         include_usage: obj
@@ -952,6 +968,7 @@ pub(crate) async fn run_turn_for_account(
             } else {
                 (res.text, Vec::new())
             };
+            turn.restore_write_tool_names(&mut calls);
             let (text, question) =
                 ReplyMarkup::render(text, turn.native_questions && calls.is_empty());
             calls.extend(question);
@@ -1139,6 +1156,7 @@ pub(crate) async fn run_turn_for_account(
                     Ok(reply) => reply,
                     Err(reason) => return Err(invalid_tool_call(reason, up_res.usage)),
                 };
+                turn_owned.restore_write_tool_names(&mut calls);
                 let mut tail = tail.map_or_else(String::new, |text| markup.push(&text));
                 let (remaining, question) = markup.finish(calls.is_empty());
                 tail.push_str(&remaining);

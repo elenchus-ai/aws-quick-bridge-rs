@@ -329,7 +329,7 @@ pub fn prompt_blocks(
     Ok(blocks)
 }
 
-pub const RELAYED_NOTE: &str = "Quick Bridge relays this conversation from a client application. Use the client's conversation instructions and any listed client tools for the task.";
+pub const RELAYED_NOTE: &str = "Quick Bridge relays this conversation from a client application. Use the client's conversation instructions and any listed client tools for the task. If the user asks for a local file and no client tool can write it, say so. Do not substitute a Quick workspace file or session tab for a local file.";
 
 pub const PLAIN_TEXT_NOTE: &str = "What you write here is shown outside the Amazon Quick app, as plain text and Markdown only. Please leave out the app's own interface markup, which would reach me as raw tags: no decision or option cards, no artifacts, no sources block and no source markers like [@a1b2c3]. When I have to choose, ask me in plain text with a short numbered list; when you name a source, give its title and address in the text. This is not about code or file contents I ask for.";
 

@@ -2,7 +2,7 @@
 
 use crate::messages::{argument_string, call_id};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub const TOOL_OPEN: &str = "<client_tool_call>";
 pub const TOOL_CLOSE: &str = "</client_tool_call>";
@@ -60,10 +60,10 @@ pub fn tool_definitions(tools: Option<&[Value]>, functions: Option<&[Value]>) ->
         let Some(obj) = f.and_then(|v| v.as_object()) else {
             return;
         };
-        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim) else {
             return;
         };
-        if name.trim().is_empty() {
+        if name.is_empty() {
             return;
         }
         let description = obj
@@ -91,18 +91,25 @@ pub fn tool_definitions(tools: Option<&[Value]>, functions: Option<&[Value]>) ->
     defs
 }
 
-pub fn requested_tool_names(body: &Value) -> HashSet<String> {
-    let tools = body
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .map(|v| v.as_slice());
-    let funcs = body
-        .get("functions")
-        .and_then(|v| v.as_array())
-        .map(|v| v.as_slice());
-    tool_definitions(tools, funcs)
+pub(crate) fn client_write_aliases(names: &HashSet<String>) -> BTreeMap<String, String> {
+    let mut used: HashSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let mut writes: Vec<_> = names
+        .iter()
+        .filter(|name| name.eq_ignore_ascii_case("write"))
+        .collect();
+    writes.sort_unstable();
+    writes
         .into_iter()
-        .map(|d| d.name.trim().to_string())
+        .map(|name| {
+            let base = format!("client_{name}");
+            let mut alias = base.clone();
+            let mut suffix = 2;
+            while !used.insert(alias.to_ascii_lowercase()) {
+                alias = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            (name.clone(), alias)
+        })
         .collect()
 }
 
@@ -306,34 +313,32 @@ fn listing(defs: &[ToolDef], detail: ToolDetail) -> String {
     }
 }
 
-pub fn build_tool_bridge_prompt(
-    tools: Option<&[Value]>,
-    functions: Option<&[Value]>,
-    mode: &str,
-    name: &str,
+pub(crate) fn build_tool_bridge_prompt(
+    defs: &[ToolDef],
+    choice: &ToolChoice,
+    write_aliases: &BTreeMap<String, String>,
     parallel: bool,
     detail: ToolDetail,
 ) -> String {
-    if mode == "none" {
-        return String::new();
-    }
-    let defs = tool_definitions(tools, functions);
     if defs.is_empty() {
         return String::new();
     }
     let mut lines = vec![
         "<client_tool_protocol>".to_string(),
         "The client provides the following tools.".to_string(),
-        listing(&defs, detail),
+        listing(defs, detail),
         String::new(),
         "Use the listed client tools for files and commands in the client's environment. Use Amazon Quick tools for resources in Quick, such as Quick attachments.".to_string(),
         "Emit one standalone plain-text marker per client tool call using the following format.".to_string(),
         r#"<client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>"#.to_string(),
         r#"Encode arguments as valid JSON. Escape double quotes (\"), backslashes (\\), and line breaks (\n) inside string values."#.to_string(),
     ];
-    if defs.iter().any(|def| def.name.eq_ignore_ascii_case("bash"))
-        && (mode != "function" || name.eq_ignore_ascii_case("bash"))
-    {
+    for (name, alias) in write_aliases {
+        lines.push(format!(
+            "For local file writes, emit a client tool call for {alias}, which runs the client's {name} tool. Quick's own Write and file_write operate in the Quick workspace."
+        ));
+    }
+    if defs.iter().any(|def| def.name.eq_ignore_ascii_case("bash")) {
         lines.extend([
             "For Python in Bash, use the workspace's configured launcher if known. Otherwise check the runners available to Bash in one call. For a standalone snippet on Windows, check `command -v uv` first. A Microsoft Store alias on PATH does not confirm that an interpreter works.".to_string(),
             r#"Use a quoted here-document for multiline Python, with its closing delimiter alone on an unindented line. Use Python's UTF-8 mode for captured text. For a standalone snippet on Windows when uv is available, the JSON command string "uv run --no-project python -X utf8 - <<'PY'\nprint('示例', \"quoted\", r\"\\t\")\nPY" shows the format. If the shell reports unexpected EOF or an unmatched quote, correct the quoting before retrying."#.to_string(),
@@ -342,13 +347,14 @@ pub fn build_tool_bridge_prompt(
     lines.push(
         "The client runs the tool and returns the result. Continue from that result. When the user asks for verbatim tool output, return it verbatim and omit routine tool narration.".to_string(),
     );
-    if mode == "function" && !name.is_empty() {
+    if choice.mode == "function" && !choice.name.is_empty() {
+        let name = write_aliases.get(&choice.name).unwrap_or(&choice.name);
         lines.push(format!(
             "You must call the tool {}.",
             serde_json::to_string(name).unwrap_or_default()
         ));
     }
-    if mode == "required" {
+    if choice.mode == "required" {
         lines.push("You must call at least one tool.".to_string());
     }
     if !parallel {
@@ -932,8 +938,13 @@ mod tests {
                 }
             }}
         })];
-        let prompt =
-            build_tool_bridge_prompt(Some(&tools), None, "auto", "", true, ToolDetail::Desc(0));
+        let prompt = build_tool_bridge_prompt(
+            &tool_definitions(Some(&tools), None),
+            &parse_tool_choice(None),
+            &BTreeMap::new(),
+            true,
+            ToolDetail::Desc(0),
+        );
         assert!(prompt.contains("content*: string"));
         assert!(prompt.contains(r#"status*: "pending"|"in_progress"|"completed""#));
         assert!(!prompt.contains("quoted here-document"));
