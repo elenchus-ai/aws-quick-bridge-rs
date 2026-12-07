@@ -697,9 +697,11 @@ impl SlidingTrackState {
             && previous != next
             && (previous - next).abs().max((current - next).abs()) > limit + tolerance
         {
-            // Picking the next tab during a slide can also leave the indicator more than one row away.
-            *geometry = MultiSpringState::new(target, target, now);
-            self.opacity = MultiSpringState::new([0.70], [1.0], now);
+            // Start near the new row so the highlight never sweeps across unrelated tabs.
+            let mut entry = target;
+            entry[position] -= (next - previous).signum() * 6.0;
+            *geometry = MultiSpringState::new(entry, target, now);
+            self.opacity = MultiSpringState::new([0.28], [1.0], now);
         }
     }
 }
@@ -931,7 +933,7 @@ mod tests {
     use gpui::rgb;
 
     #[test]
-    fn sidebar_selection_slides_to_a_neighbor_and_fades_at_more_distant_rows() {
+    fn sidebar_selection_moves_for_neighbors_and_more_distant_rows() {
         let now = Instant::now();
         let row = |center| [0.0, center, 168.0, 36.0];
         let first = row(0.0);
@@ -961,19 +963,36 @@ mod tests {
             SpringConfig::SNAPPY,
             Some(0.5),
         );
-        assert_eq!(position, third);
-        assert!(!moving);
-        assert!(state.opacity.springs[0].value < 1.0);
+        assert!(moving, "cross-item selection needs visible motion");
+        assert!(position[1] < third[1] && position[1] >= third[1] - 8.0);
+        assert!(state.opacity.springs[0].value <= 0.5);
 
         state.place_selection(settings, TrackAxis::Vertical, limit, 0.5, next_frame);
         assert_eq!(state.geometry.as_ref().unwrap().targets(), settings);
-        let (position, _) = state.geometry.as_mut().unwrap().advance(
+        let (position, moving) = state.geometry.as_mut().unwrap().advance(
             settings,
             next_frame,
             SpringConfig::SNAPPY,
             Some(0.5),
         );
-        assert_eq!(position, settings);
+        assert!(moving);
+        assert!(position[1] < settings[1] && position[1] >= settings[1] - 8.0);
+
+        let during_entry = next_frame + Duration::from_millis(48);
+        state.place_selection(settings, TrackAxis::Vertical, limit, 0.5, during_entry);
+        let geometry = state.geometry.as_mut().unwrap();
+        let (in_motion, moving) =
+            geometry.advance(settings, during_entry, SpringConfig::SNAPPY, Some(0.5));
+        assert!(moving);
+        assert!(in_motion[1] > position[1] && in_motion[1] < settings[1]);
+        let (landed, moving) = geometry.advance(
+            settings,
+            during_entry + Duration::from_millis(400),
+            SpringConfig::SNAPPY,
+            Some(0.5),
+        );
+        assert_eq!(landed, settings);
+        assert!(!moving);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "aws-quick-bridge-rs"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 default-run = "aws-quick-bridge-rs"
 description = "Rust implementation of Amazon Quick (QuickWork) bridge with Magpie-style multi-account pool, Anthropic/OpenAI gateway, CC Switch integration, and GPUI desktop app."
@@ -94,3 +94,7 @@ image = { version = "0.25", default-features = false, features = ["ico"] }
 resvg = { version = "0.45", default-features = false }
 tempfile = "3.27"
 tokio = { version = "1.54", features = ["test-util"] }
+
+[patch.crates-io]
+# GPUI 0.2.2 的 Blade 渲染器需以借用引用访问 AppKit 正在使用的 Metal 层。
+gpui = { path = "vendor/gpui-0.2.2" }
