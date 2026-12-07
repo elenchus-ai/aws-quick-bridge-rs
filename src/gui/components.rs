@@ -863,6 +863,7 @@ impl BridgeApp {
                     blur_radius: px(2.0),
                     spread_radius: px(0.0),
                 }),
+                max_slide_distance: None,
             },
             children,
         );

@@ -551,6 +551,7 @@ struct BridgeApp {
     lan_ip: Option<String>,
     active_tab: Tab,
     page_scroll: [ScrollHandle; 6],
+    dashboard_scroll_to_top: Option<motion::MultiSpringState<1>>,
     tab_transition_seq: u64,
     tab_direction: i8,
     ccswitch_use_lan: bool,
@@ -791,6 +792,7 @@ impl BridgeApp {
             lan_ip,
             active_tab: Tab::Dashboard,
             page_scroll: std::array::from_fn(|_| ScrollHandle::new()),
+            dashboard_scroll_to_top: None,
             tab_transition_seq: 0,
             tab_direction: 0,
             ccswitch_use_lan: false,
@@ -858,8 +860,44 @@ impl BridgeApp {
         self.set_option("ui_dark_mode", serde_json::Value::Bool(self.dark_mode));
     }
 
+    fn select_sidebar_tab(&mut self, tab: Tab) {
+        if tab != Tab::Dashboard || self.active_tab != Tab::Dashboard {
+            self.switch_tab(tab);
+            return;
+        }
+        let offset = self.page_scroll[tab.index()].offset().y;
+        if self.dashboard_scroll_to_top.is_none() && offset < px(0.0) {
+            self.dashboard_scroll_to_top = Some(motion::MultiSpringState::new(
+                [f32::from(offset)],
+                [0.0],
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn animate_dashboard_scroll_to_top(&mut self, now: Instant, window: &Window) {
+        let Some(animation) = &mut self.dashboard_scroll_to_top else {
+            return;
+        };
+        let ([y], moving) = animation.advance_with_policy(
+            [0.0],
+            now,
+            motion::SpringConfig::SMOOTH,
+            Some(0.5 / window.scale_factor()),
+            motion::is_reduced_motion(),
+        );
+        let scroll = &self.page_scroll[Tab::Dashboard.index()];
+        scroll.set_offset(point(scroll.offset().x, px(y)));
+        if moving {
+            motion::request_frame(window);
+        } else {
+            self.dashboard_scroll_to_top = None;
+        }
+    }
+
     fn switch_tab(&mut self, tab: Tab) {
         if self.active_tab != tab {
+            self.dashboard_scroll_to_top = None;
             self.account_menu = None;
             self.usage.dropdown = None;
             self.pending_action = None;

@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SIDEBAR_WIDTH: f32 = 192.0;
+const SIDEBAR_ROW_HEIGHT: f32 = 36.0;
+const SIDEBAR_ROW_GAP: f32 = 2.0;
 const HEADER_HEIGHT: f32 = 48.0;
 const PAGE_RIGHT_PADDING: f32 = 12.0;
 const PAGE_BOTTOM_PADDING: f32 = 12.0;
@@ -386,7 +388,7 @@ impl BridgeApp {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .h(px(36.0))
+            .h(px(SIDEBAR_ROW_HEIGHT))
             .px(px(10.0))
             .rounded(px(7.0))
             .border_1()
@@ -422,18 +424,18 @@ impl BridgeApp {
                 )))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.switch_tab(tab);
+                this.select_sidebar_tab(tab);
                 cx.notify();
             }));
-        motion::layout(motion::control_feedback(
-            item,
-            move |style, hover, press| {
+        motion::layout(
+            motion::control_feedback(item, move |style, hover, press| {
                 if !active {
                     style.background = Some(t.bg_hover.opacity(hover).into());
                 }
                 style.opacity = Some(1.0 - 0.08 * press);
-            },
-        ))
+            })
+            .clear_hover_on_leave(),
+        )
     }
 
     fn render_sidebar(
@@ -531,7 +533,7 @@ impl BridgeApp {
                 selected_nav,
                 SlidingTrackStyle {
                     axis: TrackAxis::Vertical,
-                    gap: 2.0,
+                    gap: SIDEBAR_ROW_GAP,
                     padding: 0.0,
                     track_bg: None,
                     track_border: None,
@@ -540,6 +542,7 @@ impl BridgeApp {
                     pill_border: t.border_strong,
                     pill_radius: 7.0,
                     pill_shadow: None,
+                    max_slide_distance: Some(SIDEBAR_ROW_HEIGHT + SIDEBAR_ROW_GAP),
                 },
                 nav_items,
             ))
@@ -3369,6 +3372,7 @@ impl BridgeApp {
 impl Render for BridgeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = motion::begin_frame(window, cx.entity_id());
+        self.animate_dashboard_scroll_to_top(now, window);
         let darkness = self.theme_amount(now);
         let mut t = Theme::interpolated(darkness);
         if let Some((started, _)) = self.theme_transition {
@@ -3530,6 +3534,11 @@ impl Render for BridgeApp {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.page_scroll[self.active_tab.index()])
+                                    .when(self.active_tab == Tab::Dashboard, |el| {
+                                        el.on_scroll_wheel(cx.listener(|this, _, _, _| {
+                                            this.dashboard_scroll_to_top = None;
+                                        }))
+                                    })
                                     .p(px(page_padding))
                                     .child(motion::slide_fade(
                                         ("page-transition", self.tab_transition_seq),

@@ -1,6 +1,6 @@
 [package]
 name = "aws-quick-bridge-rs"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 default-run = "aws-quick-bridge-rs"
 description = "Rust implementation of Amazon Quick (QuickWork) bridge with Magpie-style multi-account pool, Anthropic/OpenAI gateway, CC Switch integration, and GPUI desktop app."
@@ -57,6 +57,8 @@ ring = { version = "0.17", optional = true }
 semver = { version = "1.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# GPUI 旧 Metal 后端会累加半透明图元的 alpha，导致毛玻璃上的圆角出现暗点。
+gpui = { version = "0.2.2", features = ["macos-blade"], optional = true }
 block2 = { version = "0.6", optional = true }
 libc = { version = "0.2", optional = true }
 objc2 = { version = "0.6.5", optional = true }

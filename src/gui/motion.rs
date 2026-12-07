@@ -669,11 +669,39 @@ pub(super) struct SlidingTrackStyle {
     pub(super) pill_border: Hsla,
     pub(super) pill_radius: f32,
     pub(super) pill_shadow: Option<BoxShadow>,
+    pub(super) max_slide_distance: Option<f32>,
 }
 
 struct SlidingTrackState {
     geometry: Option<MultiSpringState<4>>,
     opacity: MultiSpringState<1>,
+}
+
+impl SlidingTrackState {
+    fn place_selection(
+        &mut self,
+        target: [f32; 4],
+        axis: TrackAxis,
+        max_slide_distance: Option<f32>,
+        tolerance: f32,
+        now: Instant,
+    ) {
+        let geometry = self
+            .geometry
+            .get_or_insert_with(|| MultiSpringState::new(target, target, now));
+        let position = usize::from(axis == TrackAxis::Vertical);
+        let previous = geometry.targets[position];
+        let next = target[position];
+        let current = geometry.springs[position].value;
+        if let Some(limit) = max_slide_distance
+            && previous != next
+            && (previous - next).abs().max((current - next).abs()) > limit + tolerance
+        {
+            // Picking the next tab during a slide can also leave the indicator more than one row away.
+            *geometry = MultiSpringState::new(target, target, now);
+            self.opacity = MultiSpringState::new([0.70], [1.0], now);
+        }
+    }
 }
 
 pub(super) struct SlidingTrackLayout {
@@ -795,6 +823,15 @@ impl Element for SlidingTrack {
                     geometry: None,
                     opacity: MultiSpringState::new(opacity_target, opacity_target, now),
                 });
+                if let Some(target) = target_rect {
+                    state.place_selection(
+                        target,
+                        self.style.axis,
+                        self.style.max_slide_distance,
+                        tolerance,
+                        now,
+                    );
+                }
                 let ([alpha], mut active) = state.opacity.advance_with_policy(
                     opacity_target,
                     now,
@@ -803,11 +840,7 @@ impl Element for SlidingTrack {
                     reduced,
                 );
                 let alpha = alpha.clamp(0.0, 1.0);
-                if let Some(target) = target_rect {
-                    state
-                        .geometry
-                        .get_or_insert_with(|| MultiSpringState::new(target, target, now));
-                } else if alpha == 0.0 {
+                if target_rect.is_none() && alpha == 0.0 {
                     state.geometry = None;
                 }
                 let rect = state.geometry.as_mut().and_then(|geometry| {
@@ -896,6 +929,52 @@ impl Element for SlidingTrack {
 mod tests {
     use super::*;
     use gpui::rgb;
+
+    #[test]
+    fn sidebar_selection_slides_to_a_neighbor_and_fades_at_more_distant_rows() {
+        let now = Instant::now();
+        let row = |center| [0.0, center, 168.0, 36.0];
+        let first = row(0.0);
+        let second = row(38.0);
+        let third = row(76.0);
+        let settings = row(204.0);
+        let limit = Some(38.0);
+        let mut state = SlidingTrackState {
+            geometry: None,
+            opacity: MultiSpringState::new([1.0], [1.0], now),
+        };
+
+        state.place_selection(first, TrackAxis::Vertical, limit, 0.5, now);
+        state.place_selection(second, TrackAxis::Vertical, limit, 0.5, now);
+        let geometry = state.geometry.as_mut().unwrap();
+        let (start, moving) = geometry.advance(second, now, SpringConfig::SNAPPY, Some(0.5));
+        assert_eq!(start, first);
+        assert!(moving);
+
+        // If the next click arrives before the indicator moves, sliding to the third row
+        // would still carry it through a row that is already unselected.
+        let next_frame = now + Duration::from_millis(16);
+        state.place_selection(third, TrackAxis::Vertical, limit, 0.5, next_frame);
+        let (position, moving) = state.geometry.as_mut().unwrap().advance(
+            third,
+            next_frame,
+            SpringConfig::SNAPPY,
+            Some(0.5),
+        );
+        assert_eq!(position, third);
+        assert!(!moving);
+        assert!(state.opacity.springs[0].value < 1.0);
+
+        state.place_selection(settings, TrackAxis::Vertical, limit, 0.5, next_frame);
+        assert_eq!(state.geometry.as_ref().unwrap().targets(), settings);
+        let (position, _) = state.geometry.as_mut().unwrap().advance(
+            settings,
+            next_frame,
+            SpringConfig::SNAPPY,
+            Some(0.5),
+        );
+        assert_eq!(position, settings);
+    }
 
     #[test]
     fn spring_converges_smoothly_at_60hz_and_120hz() {
