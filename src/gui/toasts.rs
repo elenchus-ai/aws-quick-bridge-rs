@@ -1,15 +1,18 @@
 //! 右上角通知队列，以及收拢和展开时的叠放布局。
 
+mod text;
+
+use super::BridgeApp;
 use super::components::Theme;
 use super::motion::{self, MultiSpringState, SpringConfig};
-use super::{BridgeApp, ui_font};
 use gpui::{
-    AnyElement, Context, MouseExitEvent, Pixels, SharedString, TextRun, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, Context, MouseExitEvent, Pixels, SharedString, Transformation, Window, canvas, div,
+    prelude::*, px, radians,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::time::{Duration, Instant};
+use text::ToastTextState;
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 const MAX_TOASTS: usize = 12;
@@ -25,13 +28,16 @@ const REFLOW_SPRING: SpringConfig = SpringConfig {
 const EXPANDED_GAP: Pixels = px(9.0);
 const SHADOW_PADDING: Pixels = px(12.0);
 const HORIZONTAL_PADDING: Pixels = px(10.0);
+const VERTICAL_PADDING: Pixels = px(10.0);
+const CARD_BORDER: Pixels = px(1.0);
 const CONTENT_GAP: Pixels = px(7.0);
 const ICON_SIZE: Pixels = px(16.0);
-const CLOSE_SIZE: Pixels = px(24.0);
-const FONT_SIZE: Pixels = px(12.5);
-const LINE_HEIGHT: Pixels = px(17.0);
-const DETAIL_FONT_SIZE: Pixels = px(11.0);
-const DETAIL_LINE_HEIGHT: Pixels = px(15.0);
+const CLOSE_SIZE: f32 = 28.0;
+const CLOSE_INSET: f32 = 4.0;
+const CLOSE_SPACE: Pixels = px(CLOSE_INSET + CLOSE_SIZE);
+const TOGGLE_HEIGHT: Pixels = px(20.0);
+const MAX_CARD_HEIGHT: Pixels = px(212.0);
+const MIN_CARD_HEIGHT: Pixels = px(49.0);
 
 pub(super) fn gateway_start_failure(port: u16, error: &anyhow::Error) -> (String, String) {
     if error.downcast_ref::<io::Error>().map(io::Error::kind) == Some(io::ErrorKind::AddrInUse) {
@@ -46,11 +52,12 @@ pub(super) fn gateway_start_failure(port: u16, error: &anyhow::Error) -> (String
 #[derive(Clone)]
 struct Toast {
     id: u64,
-    message: SharedString,
-    detail: Option<SharedString>,
+    title: SharedString,
+    content: Option<SharedString>,
     is_error: bool,
     shown_at: Instant,
     closing: Option<Instant>,
+    expanded: bool,
 }
 
 #[derive(Clone, Default)]
@@ -67,19 +74,22 @@ impl ToastQueue {
 
     pub(super) fn push(
         &mut self,
-        message: String,
-        detail: Option<String>,
+        title: String,
+        content: Option<String>,
         is_error: bool,
         now: Instant,
     ) {
         self.next_id = self.next_id.wrapping_add(1);
         self.items.push_front(Toast {
             id: self.next_id,
-            message: message.into(),
-            detail: detail.map(Into::into),
+            title: title.into(),
+            content: content
+                .filter(|content| !content.trim().is_empty())
+                .map(Into::into),
             is_error,
             shown_at: now,
             closing: None,
+            expanded: false,
         });
         self.items.truncate(MAX_TOASTS);
     }
@@ -110,6 +120,20 @@ impl ToastQueue {
         true
     }
 
+    fn toggle_expanded(&mut self, id: u64, now: Instant) -> bool {
+        let Some(toast) = self.items.iter_mut().find(|toast| toast.id == id) else {
+            return false;
+        };
+        if toast.closing.is_some() {
+            return false;
+        }
+        toast.expanded = !toast.expanded;
+        if !toast.expanded {
+            toast.shown_at = now;
+        }
+        true
+    }
+
     pub(super) fn advance(&mut self, now: Instant) -> bool {
         let count = self.items.len();
         self.items.retain(|toast| {
@@ -122,7 +146,8 @@ impl ToastQueue {
             self.hovered_at = None;
         } else if self.hovered_at.is_none() {
             for toast in &mut self.items {
-                if toast.closing.is_none()
+                if !toast.expanded
+                    && toast.closing.is_none()
                     && now.saturating_duration_since(toast.shown_at) >= TOAST_LIFETIME
                 {
                     toast.closing = Some(now);
@@ -131,6 +156,39 @@ impl ToastQueue {
             }
         }
         changed
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ToastLayout {
+    text_height: Pixels,
+    has_toggle: bool,
+    text_clipped: bool,
+}
+
+impl ToastLayout {
+    fn new(full_text_height: Pixels, expanded: bool) -> Self {
+        let preview_height = text::LINE_HEIGHT * 3.0;
+        let limit = if expanded {
+            MAX_CARD_HEIGHT - TOGGLE_HEIGHT - (VERTICAL_PADDING + CARD_BORDER) * 2.0
+        } else {
+            preview_height
+        };
+        Self {
+            text_height: full_text_height.min(limit),
+            has_toggle: full_text_height > preview_height,
+            text_clipped: full_text_height > limit,
+        }
+    }
+
+    fn card_height(self) -> Pixels {
+        let toggle_height = if self.has_toggle {
+            TOGGLE_HEIGHT
+        } else {
+            px(0.0)
+        };
+        (self.text_height + toggle_height + (VERTICAL_PADDING + CARD_BORDER) * 2.0)
+            .max(MIN_CARD_HEIGHT)
     }
 }
 
@@ -156,7 +214,7 @@ struct ToastSlot {
 impl ToastPositions {
     fn advance(
         &mut self,
-        items: &[(&Toast, Pixels)],
+        items: &[(&Toast, ToastLayout)],
         now: Instant,
         pixel_tolerance: f32,
         reduced_motion: bool,
@@ -167,7 +225,7 @@ impl ToastPositions {
             .iter()
             .find(|(toast, _)| toast.closing.is_none())
             .or_else(|| items.first())
-            .map_or(0.0, |(_, height)| f32::from(*height));
+            .map_or(0.0, |(_, layout)| f32::from(layout.card_height()));
         let mut expanded_y = 0.0;
         let mut stacked_y = 0.0;
         let mut next_move_at = now;
@@ -175,7 +233,7 @@ impl ToastPositions {
 
         let positions = items
             .iter()
-            .map(|&(toast, height)| {
+            .map(|&(toast, layout)| {
                 let destination = [expanded_y, stacked_y, front_height];
                 let slot = self.slots.entry(toast.id).or_insert_with(|| ToastSlot {
                     spring: MultiSpringState::new(destination, destination, now),
@@ -193,7 +251,7 @@ impl ToastPositions {
                         slot.move_at = now;
                     }
                     slot.destination = destination;
-                    expanded_y += f32::from(height + EXPANDED_GAP);
+                    expanded_y += f32::from(layout.card_height() + EXPANDED_GAP);
                     stacked_y += STACK_OFFSET;
                 }
 
@@ -241,43 +299,106 @@ impl BridgeApp {
     fn toast_content(
         t: Theme,
         toast: &Toast,
-        width: Pixels,
-        text_width: Pixels,
+        layout: ToastLayout,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = toast.id;
         let closing = toast.closing.is_some();
+        let text_state = ToastTextState::for_toast(id, window, cx);
         let (icon, color) = if toast.is_error {
             ("icons/danger-circle-bold.svg", t.red_text)
         } else {
             ("icons/check-circle-bold.svg", t.green_text)
         };
-        let headline = div()
+        div()
+            .relative()
+            .size_full()
             .flex()
-            .items_center()
+            .items_start()
             .gap(CONTENT_GAP)
-            .child(Self::icon(icon, f32::from(ICON_SIZE), color))
+            .pl(HORIZONTAL_PADDING)
+            .pr(CLOSE_SPACE + CONTENT_GAP)
+            .py(VERTICAL_PADDING)
             .child(
                 div()
-                    .w(text_width)
+                    .mt((text::LINE_HEIGHT - ICON_SIZE) / 2.0)
                     .flex_shrink_0()
-                    .text_size(FONT_SIZE)
-                    .line_height(LINE_HEIGHT)
-                    .whitespace_normal()
-                    .text_color(t.text_primary)
-                    .child(toast.message.clone()),
+                    .child(Self::icon(icon, f32::from(ICON_SIZE), color)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(text_state.render(toast, layout, t, window))
+                    .when(layout.has_toggle, |body| {
+                        body.child(
+                            div()
+                                .id(("toast-toggle", id))
+                                .h(TOGGLE_HEIGHT)
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .text_color(t.text_muted)
+                                .child(text::toggle_label(
+                                    if toast.expanded { "收起" } else { "展开" },
+                                    window,
+                                ))
+                                .child(
+                                    Self::raw_icon(
+                                        "icons/alt-arrow-down-bold.svg",
+                                        10.0,
+                                        t.text_muted,
+                                    )
+                                    .group_hover("toast-toggle", move |style| {
+                                        style.text_color(t.accent_text)
+                                    })
+                                    .when(
+                                        toast.expanded,
+                                        |icon| {
+                                            icon.with_transformation(Transformation::rotate(
+                                                radians(std::f32::consts::PI),
+                                            ))
+                                        },
+                                    ),
+                                )
+                                .when(!closing, |button| {
+                                    button
+                                        .group("toast-toggle")
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .hover(move |style| style.text_color(t.accent_text))
+                                        .when(t.keyboard_focus, |button| {
+                                            button.focus(|style| style.underline())
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            text_state.reset_scroll();
+                                            this.update_toasts(cx, |toasts| {
+                                                toasts.toggle_expanded(id, Instant::now())
+                                            });
+                                            cx.stop_propagation();
+                                        }))
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
                     .id(("toast-dismiss", id))
-                    .size(CLOSE_SIZE)
-                    .flex_shrink_0()
+                    .absolute()
+                    .top(px(CLOSE_INSET))
+                    .right(px(CLOSE_INSET))
+                    .size(px(CLOSE_SIZE))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
-                    .text_size(px(17.0))
-                    .line_height(px(20.0))
+                    .text_size(px(20.0))
+                    .line_height(px(23.0))
                     .text_color(t.text_muted)
                     .child("×")
                     .when(!closing, |button| {
@@ -293,28 +414,7 @@ impl BridgeApp {
                                 cx.stop_propagation();
                             }))
                     }),
-            );
-        div()
-            .w(width - px(2.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .px(HORIZONTAL_PADDING)
-            .child(headline)
-            .when_some(toast.detail.clone(), |body, detail| {
-                body.child(
-                    div()
-                        .ml(ICON_SIZE + CONTENT_GAP)
-                        .w(text_width)
-                        .flex_shrink_0()
-                        .text_size(DETAIL_FONT_SIZE)
-                        .line_height(DETAIL_LINE_HEIGHT)
-                        .whitespace_normal()
-                        .text_color(t.text_muted)
-                        .child(detail),
-                )
-            })
+            )
             .into_any_element()
     }
 
@@ -354,43 +454,18 @@ impl BridgeApp {
             motion::request_frame(window);
         }
         let (width, right) = (px(width), px(right));
-        let text_width =
-            width - px(2.0) - (HORIZONTAL_PADDING + CONTENT_GAP) * 2.0 - ICON_SIZE - CLOSE_SIZE;
+        let text_width = width
+            - (CARD_BORDER + CONTENT_GAP) * 2.0
+            - HORIZONTAL_PADDING
+            - ICON_SIZE
+            - CLOSE_SPACE;
         let available_height = (window.viewport_size().height - top).max(px(0.0));
-        let font = ui_font();
-        let measure_height = |text: &SharedString, font_size, line_height, color| {
-            let runs = [TextRun {
-                len: text.len(),
-                font: font.clone(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            window
-                .text_system()
-                .shape_text(text.clone(), font_size, &runs, Some(text_width), None)
-                .map(|lines| {
-                    lines.iter().fold(px(0.0), |height, line| {
-                        height + line.size(line_height).height
-                    })
-                })
-                .unwrap_or(line_height)
-        };
         let items: Vec<_> = toasts
             .items
             .iter()
             .map(|toast| {
-                let text_height =
-                    measure_height(&toast.message, FONT_SIZE, LINE_HEIGHT, t.text_primary);
-                let height = if let Some(detail) = &toast.detail {
-                    text_height.max(CLOSE_SIZE)
-                        + measure_height(detail, DETAIL_FONT_SIZE, DETAIL_LINE_HEIGHT, t.text_muted)
-                        + px(18.0)
-                } else {
-                    (text_height + px(22.0)).max(px(49.0))
-                };
-                (toast, height)
+                let height = text::measure_height(toast, t, text_width, window);
+                (toast, ToastLayout::new(height, toast.expanded))
             })
             .collect();
         let (positions, moving) = window.with_global_id("toast-positions".into(), |id, window| {
@@ -408,16 +483,20 @@ impl BridgeApp {
         let layers: Vec<_> = items
             .into_iter()
             .zip(positions)
-            .map(|((toast, height), position)| ToastLayer {
+            .map(|((toast, layout), position)| ToastLayer {
                 id: toast.id,
                 closing: toast.closing.is_some(),
-                height,
+                height: layout.card_height(),
                 position,
-                content: Self::toast_content(t, toast, width, text_width, cx),
+                content: Self::toast_content(t, toast, layout, window, cx),
             })
             .collect();
         let hovered = toasts.hovered_at.is_some();
-        let expanded = hovered && layers.len() > 1;
+        let reading = toasts
+            .items
+            .iter()
+            .any(|toast| toast.expanded && toast.closing.is_none());
+        let expanded = (hovered || reading) && layers.len() > 1;
         let hover_area = div()
             .id("toast-hover-area")
             .absolute()
@@ -472,7 +551,9 @@ impl BridgeApp {
                             let inset = SHADOW_PADDING + px(STACK_INSET * depth * stacked);
                             let y = px(STACK_OFFSET * depth * stacked + expanded_y * progress)
                                 .max(-SHADOW_PADDING / 2.0);
-                            let card_height = px(front_height) * stacked + layer.height * progress;
+                            let card_height = (px(front_height) * stacked
+                                + layer.height * progress)
+                                .min(MAX_CARD_HEIGHT);
                             let card_alpha =
                                 1.0 - (rank - STACK_BACK_LAYERS as f32).clamp(0.0, 1.0) * stacked;
                             let body_alpha = 1.0 - rank.clamp(0.0, 1.0) * stacked;
@@ -551,8 +632,8 @@ mod tests {
             toasts.push(index.to_string(), None, false, now);
         }
         assert_eq!(toasts.items.len(), MAX_TOASTS);
-        assert_eq!(toasts.items[0].message.as_ref(), MAX_TOASTS.to_string());
-        assert_eq!(toasts.items[MAX_TOASTS - 1].message.as_ref(), "1");
+        assert_eq!(toasts.items[0].title.as_ref(), MAX_TOASTS.to_string());
+        assert_eq!(toasts.items[MAX_TOASTS - 1].title.as_ref(), "1");
 
         let latest = toasts.items[0].id;
         assert!(toasts.dismiss(latest, now));
@@ -576,7 +657,10 @@ mod tests {
             let items: Vec<_> = queue
                 .items
                 .iter()
-                .map(|toast| (toast, px(if toast.detail.is_some() { 56.0 } else { 49.0 })))
+                .map(|toast| {
+                    let lines = if toast.content.is_some() { 2.0 } else { 1.0 };
+                    (toast, ToastLayout::new(text::LINE_HEIGHT * lines, false))
+                })
                 .collect();
             positions.advance(&items, at, 0.25, reduced_motion)
         };
@@ -649,6 +733,64 @@ mod tests {
         assert!(toasts.advance(first_expiry + motion::EXIT_DURATION));
         assert_eq!(toasts.items.len(), 1);
         assert!(toasts.advance(now + Duration::from_secs(11)));
+        assert!(toasts.items[0].closing.is_some());
+    }
+
+    #[test]
+    fn long_text_has_a_three_line_preview_and_a_capped_expanded_height() {
+        let three_lines = text::LINE_HEIGHT * 3.0;
+        assert!(!ToastLayout::new(three_lines, false).has_toggle);
+
+        let four_lines = text::LINE_HEIGHT * 4.0;
+        let preview = ToastLayout::new(four_lines, false);
+        assert!(preview.has_toggle && preview.text_clipped);
+        assert_eq!(preview.text_height, three_lines);
+        let expanded = ToastLayout::new(four_lines, true);
+        assert!(expanded.has_toggle && !expanded.text_clipped);
+        assert_eq!(expanded.text_height, four_lines);
+
+        let long = ToastLayout::new(text::LINE_HEIGHT * 100.0, true);
+        assert!(long.text_clipped);
+        assert_eq!(long.card_height(), MAX_CARD_HEIGHT);
+    }
+
+    #[test]
+    fn content_is_optional_for_both_success_and_error_toasts() {
+        let now = Instant::now();
+        let mut toasts = ToastQueue::default();
+        for is_error in [false, true] {
+            toasts.push("通知".into(), None, is_error, now);
+            assert_eq!(toasts.items[0].title.as_ref(), "通知");
+            assert!(toasts.items[0].content.is_none());
+            toasts.push("通知".into(), Some("路径 /tmp/测试".into()), is_error, now);
+            let toast = &toasts.items[0];
+            assert_eq!(toast.title.as_ref(), "通知");
+            assert_eq!(
+                toast.content.as_ref().map(SharedString::as_ref),
+                Some("路径 /tmp/测试")
+            );
+            assert_eq!(toast.is_error, is_error);
+        }
+    }
+
+    #[test]
+    fn expanding_one_toast_only_pauses_that_toast_and_collapse_restores_expiry() {
+        let now = Instant::now();
+        let mut toasts = ToastQueue::default();
+        toasts.push("short".into(), None, false, now);
+        toasts.push("long".into(), Some("detail".into()), false, now);
+        let id = toasts.items[0].id;
+        assert!(toasts.toggle_expanded(id, now));
+
+        let collapse_at = now + TOAST_LIFETIME;
+        assert!(toasts.advance(collapse_at));
+        assert!(toasts.items[0].closing.is_none());
+        assert_eq!(toasts.items[1].closing, Some(collapse_at));
+        assert!(!toasts.toggle_expanded(toasts.items[1].id, collapse_at));
+        assert!(toasts.toggle_expanded(id, collapse_at));
+        assert!(toasts.advance(collapse_at + motion::EXIT_DURATION));
+        assert!(toasts.items[0].closing.is_none());
+        assert!(toasts.advance(collapse_at + TOAST_LIFETIME));
         assert!(toasts.items[0].closing.is_some());
     }
 }

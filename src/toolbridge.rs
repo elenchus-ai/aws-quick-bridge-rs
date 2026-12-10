@@ -336,6 +336,7 @@ pub(crate) fn build_tool_bridge_prompt(
         listing(defs, detail),
         String::new(),
         "Use the listed client tools for the client's files and commands. Use Amazon Quick tools for resources in Quick, such as Quick attachments.".to_string(),
+        "When the request depends on a client file whose contents are not in the conversation, inspect it with a client tool before answering, even if its format looks binary or proprietary. Read a large file in parts or process it with a command. When you report a limitation, say whether reading the file or parsing its format failed, and give only causes the tool output supports.".to_string(),
         "When the client needs to run a tool, return one JSON code block and no accompanying prose:".to_string(),
         "```json".to_string(),
         r#"{"status":"need_tool","calls":[{"name":"TOOL_NAME","input":{}}]}"#.to_string(),
@@ -1119,6 +1120,33 @@ mod tests {
         assert!(prompt.contains("content*: string"));
         assert!(prompt.contains(r#"status*: "pending"|"in_progress"|"completed""#));
         assert!(!prompt.contains("quoted here-document"));
+    }
+
+    #[test]
+    fn every_tool_detail_asks_to_inspect_client_files_first() {
+        let tools = [json!({"function": {"name": "Read"}})];
+        let defs = tool_definitions(Some(&tools), None);
+        for &detail in TOOL_DETAILS {
+            let prompt = build_tool_bridge_prompt(
+                &defs,
+                &parse_tool_choice(None),
+                &BTreeMap::new(),
+                true,
+                detail,
+            );
+            assert!(prompt.contains("inspect it with a client tool before answering"));
+            assert!(prompt.contains("reading the file or parsing its format failed"));
+        }
+        assert!(
+            build_tool_bridge_prompt(
+                &[],
+                &parse_tool_choice(None),
+                &BTreeMap::new(),
+                true,
+                ToolDetail::Full,
+            )
+            .is_empty()
+        );
     }
 
     #[test]

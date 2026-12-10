@@ -48,14 +48,18 @@ impl BridgeApp {
         cx: &mut Context<Self>,
     ) {
         if startup.installed_update() {
-            self.set_toast(concat!("已更新到 v", env!("CARGO_PKG_VERSION")), false);
+            self.set_toast(
+                concat!("已更新到 v", env!("CARGO_PKG_VERSION")),
+                None,
+                false,
+            );
         }
         let mut first_check = Duration::from_secs(3);
         if let Some(error) = startup.take_failure() {
             if let Some(updates) = &mut self.updates {
                 updates.status = Status::Failed(error.clone());
             }
-            self.set_toast(format!("更新失败，{error}"), true);
+            self.set_toast("更新失败", Some(error), true);
             first_check = CHECK_INTERVAL;
         }
         if startup.resume_gateway {
@@ -86,8 +90,14 @@ impl BridgeApp {
         }
         updates.status = Status::Checking;
         let key = updates.key;
+        let location = updates.location.clone();
         let task = self.rt.spawn(async move {
-            let _ = tokio::task::spawn_blocking(feed::purge_finished_downloads).await;
+            tokio::task::spawn_blocking(move || {
+                feed::purge_finished_downloads();
+                location.check_destination()
+            })
+            .await
+            .context("检查应用安装位置失败")??;
             feed::download_latest(key).await
         });
         cx.notify();
@@ -96,7 +106,11 @@ impl BridgeApp {
             let _ = this.update(cx, |app, cx| {
                 let status = match result {
                     Ok(Some(prepared)) => {
-                        app.set_toast(format!("v{} 已下载，可重启更新", prepared.version), false);
+                        app.set_toast(
+                            format!("v{} 已下载", prepared.version),
+                            Some("可重启应用安装更新".into()),
+                            false,
+                        );
                         Status::Ready(prepared)
                     }
                     Ok(None) => Status::Current,
@@ -135,7 +149,7 @@ impl BridgeApp {
         };
         self.start_waiting_update(cx);
         if self.update_is_waiting() {
-            self.set_toast("当前请求结束后安装更新", false);
+            self.set_toast("当前请求结束后安装更新", None, false);
         }
         cx.notify();
         true
@@ -216,7 +230,7 @@ impl BridgeApp {
                     if was_running {
                         app.start_gateway();
                     }
-                    app.set_toast(format!("更新失败，{error}"), true);
+                    app.set_toast("更新失败", Some(error), true);
                     cx.notify();
                 }
             });

@@ -661,7 +661,7 @@ impl BridgeApp {
                 )
                 .await
                 {
-                    Self::push_toast_shared(&shared_init, &rev_init, error.message(), true);
+                    Self::push_toast_shared(&shared_init, &rev_init, error.message(), None, true);
                 }
             });
         }
@@ -917,18 +917,19 @@ impl BridgeApp {
     fn push_toast_shared(
         shared: &Mutex<GuiShared>,
         rev: &AtomicU64,
-        msg: impl Into<String>,
+        title: impl Into<String>,
+        content: Option<String>,
         is_error: bool,
     ) {
         shared
             .lock()
             .toasts
-            .push(msg.into(), None, is_error, Instant::now());
+            .push(title.into(), content, is_error, Instant::now());
         rev.fetch_add(1, Ordering::Release);
     }
 
-    fn set_toast(&self, msg: impl Into<String>, is_error: bool) {
-        Self::push_toast_shared(&self.shared, &self.ui_rev, msg, is_error);
+    fn set_toast(&self, title: impl Into<String>, content: Option<String>, is_error: bool) {
+        Self::push_toast_shared(&self.shared, &self.ui_rev, title, content, is_error);
     }
 
     fn copy_with_feedback(&mut self, feedback_id: &str, text: String, cx: &mut Context<Self>) {
@@ -1030,7 +1031,7 @@ impl BridgeApp {
                 state.server_running = false;
                 state.gateway_busy = false;
             }
-            Self::push_toast_shared(&shared, &rev, "网关已停止", false);
+            Self::push_toast_shared(&shared, &rev, "网关已停止", None, false);
             pool.log_info("Gateway stopped");
         });
     }
@@ -1046,7 +1047,7 @@ impl BridgeApp {
         }
         cfg.host = next_host.to_string();
         if let Err(e) = self.pool.update_config(cfg.clone()) {
-            self.set_toast(format!("保存失败：{e}"), true);
+            self.set_toast("保存设置失败", Some(e.to_string()), true);
             return;
         }
         self.snapshot.config = cfg;
@@ -1071,7 +1072,7 @@ impl BridgeApp {
         }
         cfg.port = port;
         if let Err(e) = self.pool.update_config(cfg.clone()) {
-            self.set_toast(format!("保存失败：{e}"), true);
+            self.set_toast("保存设置失败", Some(e.to_string()), true);
             return;
         }
         self.snapshot.config = cfg;
@@ -1086,7 +1087,7 @@ impl BridgeApp {
         cfg.options.insert(key.to_string(), value);
         match self.pool.update_config(cfg.clone()) {
             Ok(()) => self.snapshot.config = cfg,
-            Err(e) => self.set_toast(format!("保存失败：{e}"), true),
+            Err(e) => self.set_toast("保存设置失败", Some(e.to_string()), true),
         }
     }
 
@@ -1143,8 +1144,8 @@ impl BridgeApp {
         let rev = self.ui_rev.clone();
         self.rt.spawn(async move {
             match Self::refresh_quota_batch(&pool, &history, &shared, &rev, keys).await {
-                Ok(()) => Self::push_toast_shared(&shared, &rev, "额度已刷新", false),
-                Err(error) => Self::push_toast_shared(&shared, &rev, error.message(), true),
+                Ok(()) => Self::push_toast_shared(&shared, &rev, "额度已刷新", None, false),
+                Err(error) => Self::push_toast_shared(&shared, &rev, error.message(), None, true),
             }
         });
     }
@@ -1168,8 +1169,8 @@ impl BridgeApp {
                 st.quota_loading_keys.remove(&key);
             }
             match res {
-                Ok(_) => Self::push_toast_shared(&shared, &rev, "额度已更新", false),
-                Err(error) => Self::push_toast_shared(&shared, &rev, error.message(), true),
+                Ok(_) => Self::push_toast_shared(&shared, &rev, "额度已更新", None, false),
+                Err(error) => Self::push_toast_shared(&shared, &rev, error.message(), None, true),
             }
         });
     }
@@ -1186,7 +1187,7 @@ impl BridgeApp {
         if let Some(shutdown) = shutdown {
             let _ = shutdown.send(());
         }
-        self.set_toast("已取消登录", false);
+        self.set_toast("已取消登录", None, false);
     }
 
     fn start_login(&self) {
@@ -1218,7 +1219,13 @@ impl BridgeApp {
                     }
                     st.sign_in = SignInState::Idle;
                     drop(st);
-                    Self::push_toast_shared(&shared, &rev, error.to_string(), true);
+                    Self::push_toast_shared(
+                        &shared,
+                        &rev,
+                        "启动登录失败",
+                        Some(error.to_string()),
+                        true,
+                    );
                     return;
                 }
             };
@@ -1266,19 +1273,25 @@ impl BridgeApp {
             let (label, key) = match saved {
                 Ok(saved) => saved,
                 Err(error) => {
-                    Self::push_toast_shared(&shared, &rev, error.to_string(), true);
+                    Self::push_toast_shared(
+                        &shared,
+                        &rev,
+                        "登录失败",
+                        Some(error.to_string()),
+                        true,
+                    );
                     return;
                 }
             };
             let quota_reserved = shared.lock().quota_loading_keys.insert(key.clone());
-            Self::push_toast_shared(&shared, &rev, format!("已登录 {label}"), false);
+            Self::push_toast_shared(&shared, &rev, "登录成功", Some(label.clone()), false);
             pool.log_info(format!("Signed in {label}"));
             if quota_reserved {
                 let result = Self::refresh_account_quota(&pool, &history, &key).await;
                 shared.lock().quota_loading_keys.remove(&key);
                 rev.fetch_add(1, Ordering::Release);
                 if let Err(error) = result {
-                    Self::push_toast_shared(&shared, &rev, error.message(), true);
+                    Self::push_toast_shared(&shared, &rev, error.message(), None, true);
                 }
             }
         });
@@ -1301,13 +1314,17 @@ impl BridgeApp {
         if let Some(url) = url
             && open::that(url).is_err()
         {
-            self.set_toast("无法打开浏览器，请复制链接后打开", true);
+            self.set_toast("无法打开浏览器", Some("请复制链接后打开".into()), true);
         }
     }
 
     fn paste_login_callback(&self, cx: &mut Context<Self>) {
         let Some(callback) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.set_toast("请先复制浏览器地址栏中的完整回调地址", true);
+            self.set_toast(
+                "未找到回调地址",
+                Some("请先复制浏览器地址栏中的完整回调地址".into()),
+                true,
+            );
             return;
         };
         let (attempt, submitter) = {
@@ -1342,8 +1359,12 @@ impl BridgeApp {
                 Ok(ManualCallback::Completed) => return,
                 Err(error) => {
                     login.submitting = false;
-                    st.toasts
-                        .push(error.to_string(), None, true, Instant::now());
+                    st.toasts.push(
+                        "提交回调失败".into(),
+                        Some(error.to_string()),
+                        true,
+                        Instant::now(),
+                    );
                 }
             }
             rev.fetch_add(1, Ordering::Release);
@@ -1376,12 +1397,24 @@ impl BridgeApp {
             shared.lock().sign_in = SignInState::Idle;
             let keys = match result {
                 Ok(keys) if keys.is_empty() => {
-                    Self::push_toast_shared(&shared, &rev, "本机 Quick 账号已在账号池中", false);
+                    Self::push_toast_shared(
+                        &shared,
+                        &rev,
+                        "本机 Quick 账号已在账号池中",
+                        None,
+                        false,
+                    );
                     return;
                 }
                 Ok(keys) => keys,
                 Err(error) => {
-                    Self::push_toast_shared(&shared, &rev, error.to_string(), true);
+                    Self::push_toast_shared(
+                        &shared,
+                        &rev,
+                        "导入账号失败",
+                        Some(error.to_string()),
+                        true,
+                    );
                     return;
                 }
             };
@@ -1403,6 +1436,7 @@ impl BridgeApp {
                 &shared,
                 &rev,
                 format!("已导入 {count} 个本机 Quick 账号"),
+                None,
                 false,
             );
             pool.log_info(format!("已导入 {count} 个本机 Quick 账号"));
@@ -1492,8 +1526,16 @@ impl BridgeApp {
                 }
             }
             match outcome {
-                Ok(resolved) => Self::push_toast_shared(&shared, &rev, resolved, false),
-                Err(e) => Self::push_toast_shared(&shared, &rev, format!("{e}"), true),
+                Ok(resolved) => {
+                    Self::push_toast_shared(&shared, &rev, "模型探测完成", Some(resolved), false)
+                }
+                Err(e) => Self::push_toast_shared(
+                    &shared,
+                    &rev,
+                    "模型探测失败",
+                    Some(e.to_string()),
+                    true,
+                ),
             }
         });
     }
@@ -1576,11 +1618,11 @@ impl BridgeApp {
         self.desktop_link_generation = self.desktop_link_generation.wrapping_add(1);
         if self.desktop_link_waiting {
             self.desktop_link_waiting = false;
-            self.set_toast("已取消接入变更", false);
+            self.set_toast("已取消接入变更", None, false);
             return;
         }
         if let Err(error) = claude_link::check_location() {
-            self.set_toast(error.to_string(), true);
+            self.set_toast("无法变更接入", Some(error.to_string()), true);
             return;
         }
         let generation = self.desktop_link_generation;
@@ -1599,7 +1641,11 @@ impl BridgeApp {
                         if waiting_for_desktop {
                             if !notified {
                                 notified = true;
-                                view.set_toast("Claude Desktop 完全退出后会自动应用", false);
+                                view.set_toast(
+                                    "等待 Claude Desktop 退出",
+                                    Some("完全退出后会自动应用".into()),
+                                    false,
+                                );
                             }
                             return false;
                         }
@@ -1667,7 +1713,9 @@ impl BridgeApp {
                                 );
                                 view.bump_ui();
                             }
-                            Err(error) => view.set_toast(format!("接入变更失败：{error}"), true),
+                            Err(error) => {
+                                view.set_toast("接入变更失败", Some(error.to_string()), true)
+                            }
                         }
                         cx.notify();
                         true
@@ -1719,7 +1767,7 @@ impl BridgeApp {
                         view.bump_ui();
                     }
                     Ok(false) => {}
-                    Err(error) => view.set_toast(format!("导出失败：{error}"), true),
+                    Err(error) => view.set_toast("导出失败", Some(error.to_string()), true),
                 }
                 cx.notify();
             });

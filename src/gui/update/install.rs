@@ -86,12 +86,18 @@ impl InstallLocation {
         }
     }
 
+    pub(super) fn check_destination(&self) -> Result<()> {
+        self.staging_dir()?.close().context("无法清理更新暂存目录")
+    }
+
     fn staging_dir(&self) -> Result<tempfile::TempDir> {
         #[cfg(target_os = "macos")]
         let parent = self.bundle.parent();
         #[cfg(target_os = "windows")]
         let parent = self.executable.parent();
         let parent = parent.context("无法定位应用安装目录")?;
+        #[cfg(target_os = "macos")]
+        check_writable_volume(parent)?;
         tempfile::Builder::new()
             .prefix(".quick-bridge-update-")
             .tempdir_in(parent)
@@ -129,6 +135,28 @@ impl InstallLocation {
         let _ = prepared.directory.keep();
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn check_writable_volume(directory: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = CString::new(directory.as_os_str().as_bytes())?;
+    let mut stats = MaybeUninit::uninit();
+    // SAFETY: The path is NUL-terminated and stats points to writable statvfs storage.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("无法检查应用所在目录 {}", directory.display()));
+    }
+    // SAFETY: A successful statvfs call initialized stats.
+    let flags = unsafe { stats.assume_init() }.f_flag;
+    ensure!(
+        flags & libc::ST_RDONLY == 0,
+        "应用正在只读位置运行。请退出，在访达中将 Quick Bridge.app 拖到「应用程序」，再从那里打开。"
+    );
+    Ok(())
 }
 
 #[derive(Default)]

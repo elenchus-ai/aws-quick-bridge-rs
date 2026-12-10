@@ -95,8 +95,12 @@ impl BridgeApp {
                     overwrite: false,
                 },
                 Err(error) => {
-                    st.toasts
-                        .push(error.to_string(), None, true, Instant::now());
+                    st.toasts.push(
+                        "读取账号数据失败".into(),
+                        Some(error.to_string()),
+                        true,
+                        Instant::now(),
+                    );
                     AccountImportState::Input
                 }
             };
@@ -109,13 +113,17 @@ impl BridgeApp {
             return;
         };
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.set_toast("请先复制要导入的 JSON 文本", true);
+            self.set_toast(
+                "剪贴板没有文本",
+                Some("请先复制要导入的 JSON 文本".into()),
+                true,
+            );
             return;
         };
         if input.update(cx, |input, cx| input.replace_all(text, cx)) {
             input.focus_handle(cx).focus(window);
         } else {
-            self.set_toast("账号数据超过 4 MiB", true);
+            self.set_toast("账号数据超过 4 MiB", None, true);
         }
     }
 
@@ -172,7 +180,7 @@ impl BridgeApp {
                             return;
                         }
                     }
-                    _ => view.set_toast("无法打开账号文件选择窗口", true),
+                    _ => view.set_toast("无法打开账号文件选择窗口", None, true),
                 }
                 view.shared.lock().account_import = previous;
                 view.bump_ui();

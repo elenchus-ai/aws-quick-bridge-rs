@@ -295,13 +295,18 @@ impl BridgeApp {
                                                                 .inspect(|_| {
                                                                     this.set_toast(
                                                                         "已设为主账号",
+                                                                        None,
                                                                         false,
                                                                     );
                                                                 }),
                                                             AccountAction::Remove => unreachable!(),
                                                         };
                                                         if let Err(error) = result {
-                                                            this.set_toast(error.to_string(), true);
+                                                            this.set_toast(
+                                                                "设置主账号失败",
+                                                                Some(error.to_string()),
+                                                                true,
+                                                            );
                                                         }
                                                         cx.stop_propagation();
                                                     },
@@ -360,9 +365,13 @@ impl BridgeApp {
                                     match this.pool.delete_account(&key) {
                                         Ok(()) => {
                                             this.dismiss_account_menu(window, cx);
-                                            this.set_toast("已移除账号", false);
+                                            this.set_toast("已移除账号", None, false);
                                         }
-                                        Err(error) => this.set_toast(error.to_string(), true),
+                                        Err(error) => this.set_toast(
+                                            "移除账号失败",
+                                            Some(error.to_string()),
+                                            true,
+                                        ),
                                     }
                                 },
                                 cx,

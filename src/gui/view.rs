@@ -1021,9 +1021,13 @@ impl BridgeApp {
                                             Ok(()) => {
                                                 this.snapshot.config = config;
                                                 this.show_full_key = false;
-                                                this.set_toast("已更换密钥", false);
+                                                this.set_toast("已更换密钥", None, false);
                                             }
-                                            Err(error) => this.set_toast(error.to_string(), true),
+                                            Err(error) => this.set_toast(
+                                                "更换密钥失败",
+                                                Some(error.to_string()),
+                                                true,
+                                            ),
                                         }
                                     },
                                     cx,
@@ -1843,7 +1847,11 @@ impl BridgeApp {
                                 move |this, _, _| {
                                     if let Err(error) = this.pool.set_enabled(&key_toggle, !enabled)
                                     {
-                                        this.set_toast(error.to_string(), true);
+                                        this.set_toast(
+                                            "更新账号状态失败",
+                                            Some(error.to_string()),
+                                            true,
+                                        );
                                     }
                                 },
                                 cx,
@@ -2075,7 +2083,7 @@ impl BridgeApp {
                         BtnVariant::Ghost,
                         |this, _, _| {
                             this.pool.reload_accounts_from_disk();
-                            this.set_toast("已重载账号文件", false);
+                            this.set_toast("已重载账号文件", None, false);
                         },
                         cx,
                     ))
@@ -2299,9 +2307,9 @@ impl BridgeApp {
                 },
                 move |this, _, _| {
                     if open::that(&link_to_open).is_err() {
-                        this.set_toast("无法打开 CC Switch，请确认已安装", true);
+                        this.set_toast("无法打开 CC Switch", Some("请确认已安装".into()), true);
                     } else {
-                        this.set_toast("已发送至 CC Switch", false);
+                        this.set_toast("已发送至 CC Switch", None, false);
                     }
                 },
                 cx,
@@ -3285,7 +3293,7 @@ impl BridgeApp {
                                 this.pool.clear_logs();
                                 this.log_filter = LogFilter::All;
                                 this.log_page_start = 0;
-                                this.set_toast("已清空日志", false);
+                                this.set_toast("已清空日志", None, false);
                             },
                             cx,
                         )),

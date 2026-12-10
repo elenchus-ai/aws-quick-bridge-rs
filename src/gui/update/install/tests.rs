@@ -2,6 +2,23 @@ use super::*;
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_read_only_volume_reports_how_to_install_the_app() {
+    // The system applications are on macOS's read-only system volume.
+    let bundle = PathBuf::from("/System/Applications/Quick Bridge.app");
+    let location = InstallLocation {
+        executable: bundle.join("Contents/MacOS/QuickBridge"),
+        bundle,
+    };
+
+    let error = location.check_destination().unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "应用正在只读位置运行。请退出，在访达中将 Quick Bridge.app 拖到「应用程序」，再从那里打开。"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_install_replaces_the_signed_bundle_and_recovers_if_launch_fails() -> Result<()> {
     fn bundle(parent: &Path, version: &str) -> Result<PathBuf> {
         let bundle = parent.join("Quick Bridge.app");
@@ -40,6 +57,8 @@ fn macos_install_replaces_the_signed_bundle_and_recovers_if_launch_fails() -> Re
         .status()?;
     ensure!(zipped.success(), "could not archive fixture bundle");
     let location = InstallLocation::from_executable(original.join("Contents/MacOS/QuickBridge"))?;
+    location.check_destination()?;
+    assert_eq!(fs::read_dir(installed.path())?.count(), 1);
     let version = Version::new(0, 1, 6);
     let plist = original.join("Contents/Info.plist");
     let result = apply_package(&location, &archive, &version, || {
