@@ -81,22 +81,26 @@ fn image_part(block: &Value) -> Option<Value> {
     None
 }
 
-fn result_text(block: &Value) -> String {
+fn result_content(block: &Value) -> Value {
     let mut parts = Vec::new();
     match block.get("content") {
-        Some(Value::String(s)) => parts.push(s.clone()),
+        Some(Value::String(s)) => parts.push(Value::String(s.clone())),
         Some(Value::Array(arr)) => {
             for p in arr {
                 match p.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                     "text" => {
                         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                            parts.push(t.to_string());
+                            parts.push(Value::String(t.to_string()));
                         }
                     }
-                    "image" => parts.push("[image]".to_string()),
+                    // 只保留工具实际返回的内嵌图片。附件开关和文件名由组帧阶段统一处理。
+                    "image" if p["source"]["type"] == "base64" => {
+                        parts.push(image_part(p).unwrap_or_else(|| json!("[image]")));
+                    }
+                    "image" => parts.push(json!("[image]")),
                     "tool_reference" => {
                         if let Some(n) = p.get("tool_name").and_then(|v| v.as_str()) {
-                            parts.push(format!("Tool loaded: {n}"));
+                            parts.push(Value::String(format!("Tool loaded: {n}")));
                         }
                     }
                     _ => {}
@@ -105,16 +109,43 @@ fn result_text(block: &Value) -> String {
         }
         _ => {}
     }
-    let text = parts.join("\n");
-    let is_err = block
-        .get("is_error")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if is_err && !text.to_ascii_lowercase().starts_with("error") {
-        format!("Error: {text}").trim().to_string()
+    let starts_with_error = parts
+        .first()
+        .and_then(Value::as_str)
+        .and_then(|text| text.get(..5))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error"));
+    let add_error = block["is_error"] == true && !starts_with_error;
+    // content_text 会直接拼接各段，因此图片两侧也要保留原来的换行。
+    let mut text = if add_error {
+        "Error: ".to_owned()
     } else {
-        text
+        String::new()
+    };
+    let mut content = Vec::new();
+    for (index, part) in parts.into_iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        if let Value::String(t) = part {
+            text.push_str(&t);
+        } else {
+            if !text.is_empty() {
+                content.push(json!({"type":"text","text":text}));
+                text.clear();
+            }
+            content.push(part);
+        }
     }
+    if add_error {
+        text.truncate(text.trim_end().len());
+    }
+    if content.is_empty() {
+        return Value::String(text);
+    }
+    if !text.is_empty() {
+        content.push(json!({"type":"text","text":text}));
+    }
+    Value::Array(content)
 }
 
 fn convert_messages(list: &[Value]) -> Vec<Value> {
@@ -170,7 +201,7 @@ fn convert_messages(list: &[Value]) -> Vec<Value> {
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or(""),
-                    "content": result_text(b),
+                    "content": result_content(b),
                     "is_error": b["is_error"].as_bool().unwrap_or(false),
                 }));
             }

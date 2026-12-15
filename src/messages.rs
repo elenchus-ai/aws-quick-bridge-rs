@@ -34,7 +34,10 @@ pub struct InlineImage {
     pub name: String,
     pub mime_type: String,
     pub base64: String,
+    pub(crate) from_tool: bool,
 }
+
+const MAX_INLINE_IMAGES: usize = 10;
 
 fn image_ext(mime: &str) -> Option<&'static str> {
     match mime {
@@ -59,7 +62,15 @@ fn image_part_url(part: &Value) -> String {
 }
 
 /// 将 OpenAI `content` 字段展平为纯文本；若传入 `images`，自动提取内联 data-URI 图片。
-pub fn content_text(content: Option<&Value>, mut images: Option<&mut Vec<InlineImage>>) -> String {
+pub fn content_text(content: Option<&Value>, images: Option<&mut Vec<InlineImage>>) -> String {
+    render_content(content, images, false)
+}
+
+fn render_content(
+    content: Option<&Value>,
+    mut images: Option<&mut Vec<InlineImage>>,
+    from_tool: bool,
+) -> String {
     let Some(content) = content else {
         return String::new();
     };
@@ -96,12 +107,14 @@ pub fn content_text(content: Option<&Value>, mut images: Option<&mut Vec<InlineI
                             let mime = caps[1].to_ascii_lowercase();
                             if let (Some(ext), Some(imgs)) =
                                 (image_ext(&mime), images.as_deref_mut())
+                                && imgs.len() < MAX_INLINE_IMAGES
                             {
                                 let name = format!("image_{}.{ext}", imgs.len() + 1);
                                 imgs.push(InlineImage {
                                     name: name.clone(),
                                     mime_type: mime,
                                     base64: caps[2].to_string(),
+                                    from_tool,
                                 });
                                 out.push_str(&format!("[image: attached file {name}]"));
                                 continue;
@@ -197,13 +210,14 @@ pub fn prompt_blocks(
         }
         turns += 1;
         let allow_img = role == "user" || role == "tool";
-        let content = content_text(
+        let content = render_content(
             m.get("content"),
             if allow_img {
                 images.as_deref_mut()
             } else {
                 None
             },
+            role == "tool",
         );
         let has_content = !content.trim().is_empty();
         only_user_text = if role == "user" {

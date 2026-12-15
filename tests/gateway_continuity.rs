@@ -18,6 +18,8 @@ use quick::{account, complete, receive, send};
 const SIGN_IN: &str = "test-gateway-key";
 const LIMIT_NOTICE: &str = "You've reached your usage limit. Check your profile for details.";
 const DESKTOP_PROMPT: &str = "read Desktop fixture";
+const AGENT_PROMPT: &str = "delegate after thinking";
+const PROGRESS: &str = "Checking the remaining lines.";
 const DESKTOP_COMMAND: &str = r#"uv run --no-project python -X utf8 - <<'PY'
 from collections import Counter
 counts = Counter(['“示例”', '“示例”'])
@@ -140,6 +142,16 @@ async fn quick_turn(
                     json!({"text":" Check your profile for details."}),
                 )
                 .await;
+            } else if text == AGENT_PROMPT {
+                send(&mut ws, "thinking_delta", json!({"text":"first"})).await;
+                send(&mut ws, "text_delta", json!({"text":PROGRESS})).await;
+                send(&mut ws, "thinking_delta", json!({"text":"second"})).await;
+                let payload = json!({"status":"need_tool","calls":[
+                    {"name":"Agent","input":{"prompt":"检查剩余内容","description":"Review"}}
+                ]});
+                for delta in ["`", "``j", &format!("son\n{payload}\n``"), "`"] {
+                    send(&mut ws, "text_delta", json!({"text":delta})).await;
+                }
             } else if text.starts_with(DESKTOP_PROMPT) {
                 let payload = json!({"status":"need_tool","calls":[
                     {"name":"Bash","input":{"command":DESKTOP_COMMAND}}
@@ -747,7 +759,7 @@ fn ask_user_question_tool() -> Value {
     })
 }
 
-fn read_question_response(response: &str, stream: bool) -> (Value, Value) {
+fn read_tool_response(response: &str, stream: bool) -> (Value, Value) {
     if !stream {
         let response: Value = serde_json::from_str(response).unwrap();
         assert_eq!(response["stop_reason"], "tool_use");
@@ -783,6 +795,42 @@ fn read_question_response(response: &str, stream: bool) -> (Value, Value) {
         .collect();
     call["input"] = serde_json::from_str(&input).unwrap();
     (json!({"type":"text","text":text}), call)
+}
+
+async fn check_interleaved_tool(
+    client: &reqwest::Client,
+    gateway: &RunningServer,
+    turns: &mut mpsc::UnboundedReceiver<(String, Value)>,
+) {
+    for stream in [true, false] {
+        let response = client
+            .post(format!("http://{}/v1/messages", gateway.addr))
+            .bearer_auth(SIGN_IN)
+            .json(&json!({
+                "model":"smart", "stream":stream, "max_tokens":32000,
+                "thinking":{"type":"adaptive","display":if stream {"updates"} else {"omitted"}},
+                "messages":[{"role":"user","content":AGENT_PROMPT}],
+                "tools":[{"name":"Agent","input_schema":{"type":"object"}}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        turns.recv().await.unwrap();
+        assert!(!response.contains("need_tool"), "stream={stream}");
+        let (text, call) = read_tool_response(&response, stream);
+        assert_eq!(text["text"], PROGRESS);
+        assert_eq!(call["name"], "Agent");
+        assert_eq!(
+            call["input"],
+            json!({"prompt":"检查剩余内容","description":"Review"})
+        );
+        assert_eq!(response.contains("second"), stream);
+    }
 }
 
 async fn check_native_questions(
@@ -825,7 +873,7 @@ async fn check_native_questions(
                 .contains("a Quick decision card")
         );
 
-        let (text, call) = read_question_response(&response, stream);
+        let (text, call) = read_tool_response(&response, stream);
         let shown = text["text"].as_str().unwrap();
         assert!(shown.contains("可以继续推进。"));
         assert!(shown.contains(MARKUP_EXAMPLE));
@@ -986,6 +1034,7 @@ async fn resumes_after_restart_fails_over_on_quota_and_stops_on_disconnect() {
     assert_eq!(probe_turn["thinking_effort"], "off");
     assert_eq!(probe["content"][0]["text"], "fixture answer");
     check_desktop_tool_bridge(&client, &first, &mut turns).await;
+    check_interleaved_tool(&client, &first, &mut turns).await;
     check_desktop_write(&client, &first, &mut turns).await;
     check_quick_markup(&client, &first, &mut turns).await;
     for (path, model) in [

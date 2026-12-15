@@ -254,6 +254,87 @@ async fn image_reference_is_budgeted_with_the_system_prompt() {
     );
 }
 
+fn tool_screenshot(data: &str) -> Value {
+    crate::gateway::anthropic::to_chat(&json!({
+        "messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"shot","name":"Read","input":{}}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"shot","is_error":true,"content":[
+                    {"type":"text","text":"partial"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+                    {"type":"tool_reference","tool_name":"Read"},
+                    {"type":"text","text":"done"}
+                ]}
+            ]}
+        ]
+    })).chat
+}
+
+#[tokio::test]
+async fn tool_image_obeys_attachments_setting_and_preserves_result_order() {
+    let body = tool_screenshot("AQID");
+    let cfg = Settings::from_options(json!({"attachments":false}).as_object().unwrap());
+    let turn = prepare(&body, &cfg).unwrap();
+    assert_eq!(turn.convo[1]["is_error"], true);
+    let auth = serde_json::from_value(json!({"access":"fixture"})).unwrap();
+    let session = UpstreamSession::from_auth(&auth, &cfg);
+    let disabled = compose(
+        &turn,
+        "smart",
+        &auth,
+        &cfg,
+        &session,
+        ComposeContext::initial("thread", None),
+    )
+    .await
+    .unwrap();
+    let expected = "Local client tool output (call_id=shot, name=Read): Error: partial\n[image]\nTool loaded: Read\ndone";
+    assert!(disabled.input.prompt.ends_with(expected));
+    assert!(disabled.input.attachments.is_empty());
+    assert!(
+        !user_message(&session, &cfg, &disabled.input)
+            .to_string()
+            .contains("AQID")
+    );
+
+    let mut images = Vec::new();
+    let blocks = prompt_blocks(
+        &turn.convo[1..],
+        Some(&turn.convo),
+        Some(&mut images),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].base64, "AQID");
+    assert_eq!(
+        blocks,
+        [expected.replace("[image]", "[image: attached file image_1.png]")]
+    );
+}
+
+#[test]
+fn tool_images_share_the_image_limit_with_user_images() {
+    let image =
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}});
+    let request = crate::gateway::anthropic::to_chat(&json!({"messages":[
+        {"role":"user","content":[image]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"shot","content":vec![image; 10]}]}
+    ]}));
+    let mut images = Vec::new();
+    let blocks = prompt_blocks(
+        request.chat["messages"].as_array().unwrap(),
+        None,
+        Some(&mut images),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(images.len(), 10);
+    assert!(blocks[0].ends_with("[image: attached file image_1.png]"));
+    assert!(blocks[1].ends_with("[image: attached file image_10.png]\n[image]"));
+    assert!(!blocks[1].contains("image_11"));
+}
+
 #[tokio::test]
 async fn text_attachment_is_budgeted_after_the_history_is_uploaded() {
     let input = compose_with_attachment(
@@ -275,7 +356,7 @@ async fn text_attachment_is_budgeted_after_the_history_is_uploaded() {
 }
 
 #[tokio::test]
-async fn failed_large_tool_upload_does_not_send_a_partial_document() {
+async fn failed_tool_upload_does_not_send_partial_results() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let auth = serde_json::from_value(json!({
         "access":"fixture", "tenantUrl":format!("http://{}", listener.local_addr().unwrap())
@@ -296,6 +377,24 @@ async fn failed_large_tool_upload_does_not_send_a_partial_document() {
         ComposeContext::initial("thread", None),
     )
     .await;
+    for data in ["AQID", "invalid!"] {
+        let turn = prepare(&tool_screenshot(data), &cfg).unwrap();
+        let error = compose(
+            &turn,
+            &turn.model,
+            &auth,
+            &cfg,
+            &UpstreamSession::from_auth(&auth, &cfg),
+            ComposeContext::initial("thread", None),
+        )
+        .await
+        .err()
+        .expect("must not refer to an unattached screenshot");
+        let failure = failure_from_error(&error, None);
+        assert_eq!(failure.code, "attachment_upload_failed");
+        assert_eq!(failure.status, if data == "AQID" { 502 } else { 400 });
+        assert!(!failure.message.contains(data));
+    }
     server.abort();
     let error = result
         .err()

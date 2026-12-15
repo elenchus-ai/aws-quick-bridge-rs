@@ -8,6 +8,7 @@ pub mod gateway;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod login;
+mod markdown;
 pub mod messages;
 pub mod oauth;
 pub mod pool;

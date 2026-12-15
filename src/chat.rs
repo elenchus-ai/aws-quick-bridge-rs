@@ -14,7 +14,7 @@ use crate::qbs::{self, SpentAllowance, UploadedAttachment};
 use crate::threads::{ThreadHistory, ThreadMatch, ThreadPrompt, ThreadStore, ToolAnchor, digest};
 use crate::toolbridge::{
     BridgeStream, TOOL_DETAILS, ToolCallError, ToolCallReply, ToolDetail, build_tool_bridge_prompt,
-    client_write_aliases, parse_client_tool_calls, parse_tool_choice, tool_definitions,
+    client_write_aliases, parse_tool_choice, tool_definitions,
 };
 use crate::upstream::{
     ContextUsage, TurnInput, UpstreamError, UpstreamErrorKind, UpstreamEvent, UpstreamSession,
@@ -387,6 +387,11 @@ pub struct PreparedTurn {
 }
 
 impl PreparedTurn {
+    fn tool_bridge(&self) -> Option<BridgeStream> {
+        self.bridge
+            .then(|| BridgeStream::new(self.bridge_allowed.clone()))
+    }
+
     fn restore_write_tool_names(&self, calls: &mut [ToolCallReply]) {
         for call in calls {
             if let Some((name, _)) = self
@@ -755,13 +760,33 @@ async fn compose(
         let first_image = usize::from(previous.context_attachment.is_some());
         input.attachments = previous.input.attachments[first_image..].to_vec();
     } else {
-        for img in images.into_iter().take(10) {
-            if let Ok(bytes) = B64.decode(img.base64.trim())
-                && let Ok(att) =
-                    qbs::upload_attachment(auth, cfg, &img.name, &img.mime_type, &bytes, thread_id)
-                        .await
+        for img in images {
+            let bytes = match B64.decode(img.base64.trim()) {
+                Ok(bytes) => bytes,
+                Err(_) if img.from_tool => {
+                    return Err(UpstreamError::new(
+                        UpstreamErrorKind::Attachment,
+                        format!("Invalid base64 data for tool result image {}", img.name),
+                        400,
+                    ));
+                }
+                Err(_) => continue,
+            };
+            match qbs::upload_attachment(auth, cfg, &img.name, &img.mime_type, &bytes, thread_id)
+                .await
             {
-                input.attachments.push(att);
+                Ok(att) => input.attachments.push(att),
+                Err(error) if img.from_tool => {
+                    return Err(UpstreamError::new(
+                        UpstreamErrorKind::Attachment,
+                        format!(
+                            "Could not deliver tool result image {} to Amazon Quick",
+                            img.name
+                        ),
+                        error.status,
+                    ));
+                }
+                Err(_) => {}
             }
         }
     }
@@ -934,6 +959,26 @@ pub enum TurnEvent {
     Error(ChatFailure),
 }
 
+// 两种响应模式都需要保留思考与正文的交界，不能从拼接后的正文推断边界。
+fn bridge_delta(event: UpstreamEvent, bridge: &mut Option<BridgeStream>) -> Option<TurnEvent> {
+    match event {
+        UpstreamEvent::Reasoning(text) if !text.is_empty() => {
+            if let Some(bridge) = bridge {
+                bridge.reasoning();
+            }
+            Some(TurnEvent::Reasoning(text))
+        }
+        UpstreamEvent::Text(text) if !text.is_empty() => {
+            let text = match bridge {
+                Some(bridge) => bridge.push(&text)?,
+                None => text,
+            };
+            Some(TurnEvent::Text(text))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletedTurn {
     pub id: String,
@@ -1061,16 +1106,29 @@ pub(crate) async fn run_turn_for_account(
                 }
             };
 
+            let mut bridge = turn.tool_bridge();
             let mut reasoning = String::new();
+            let mut text = res.text;
+            if turn.bridge {
+                // 原文已由上游收齐，复用其缓冲区收集去掉工具请求后的正文。
+                text.clear();
+            }
             while let Ok(ev) = ev_rx.try_recv() {
-                if let UpstreamEvent::Reasoning(r) = ev {
-                    reasoning.push_str(&r);
+                match bridge_delta(ev, &mut bridge) {
+                    Some(TurnEvent::Reasoning(r)) => reasoning.push_str(&r),
+                    Some(TurnEvent::Text(t)) if turn.bridge => text.push_str(&t),
+                    _ => {}
                 }
             }
 
-            let (text, mut calls) = if turn.bridge {
-                match parse_client_tool_calls(&res.text, &turn.bridge_allowed) {
-                    Ok(reply) => reply,
+            let mut calls = if let Some(mut bridge) = bridge {
+                match bridge.finish() {
+                    Ok((tail, calls)) => {
+                        if let Some(tail) = tail {
+                            text.push_str(&tail);
+                        }
+                        calls
+                    }
                     Err(reason) => {
                         let err = invalid_tool_call(reason, res.usage);
                         finish_failure(&err).await;
@@ -1078,7 +1136,7 @@ pub(crate) async fn run_turn_for_account(
                     }
                 }
             } else {
-                (res.text, Vec::new())
+                Vec::new()
             };
             turn.restore_write_tool_names(&mut calls);
             let text = turn.omit_completed_writes(&mut calls).unwrap_or(text);
@@ -1159,9 +1217,7 @@ pub(crate) async fn run_turn_for_account(
 
             let (res, mut bridge, mut markup, mut reply) = loop {
                 let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-                let mut bridge = turn_owned
-                    .bridge
-                    .then(|| BridgeStream::new(turn_owned.bridge_allowed.clone()));
+                let mut bridge = turn_owned.tool_bridge();
                 let mut markup = ReplyMarkup::new(turn_owned.native_questions);
                 let mut reply = String::new();
                 let relay = async {
@@ -1176,25 +1232,16 @@ pub(crate) async fn run_turn_for_account(
                             event = ev_rx.recv() => event,
                         };
                         let Some(event) = event else { break };
-                        let visible = match event {
-                            UpstreamEvent::Reasoning(text) if !text.is_empty() => {
-                                TurnEvent::Reasoning(text)
-                            }
-                            UpstreamEvent::Text(text) if !text.is_empty() => {
-                                let ready = match &mut bridge {
-                                    Some(bridge) => bridge.push(&text),
-                                    None => Some(text),
-                                };
-                                let Some(ready) = ready else { continue };
-                                let ready = markup.push(&ready);
-                                if ready.is_empty() {
-                                    continue;
-                                }
-                                reply.push_str(&ready);
-                                TurnEvent::Text(ready)
-                            }
-                            _ => continue,
+                        let Some(mut visible) = bridge_delta(event, &mut bridge) else {
+                            continue;
                         };
+                        if let TurnEvent::Text(text) = &mut visible {
+                            *text = markup.push(text);
+                            if text.is_empty() {
+                                continue;
+                            }
+                            reply.push_str(text);
+                        }
                         if let Some(tx) = first_tx.take() {
                             let _ = tx.send(Ok(()));
                         }

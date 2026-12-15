@@ -1,5 +1,6 @@
 //! 客户端工具 JSON 协议桥接。
 
+use crate::markdown::Markdown;
 use crate::messages::{argument_string, call_id};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -25,9 +26,8 @@ pub const TOOL_DETAILS: &[ToolDetail] = &[
 ];
 
 const NAMES_MAX: usize = 12_000;
-const TEXT_MARKERS: &[&str] = &[TOOL_OPEN, "```", "~~~"];
 static MARKDOWN_FENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^[\t ]*(`{3,}|~{3,})[\t ]*([^\r\n]*)(?:\r?\n|$)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?m)^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)(?:\n|$)").unwrap());
 static TOOL_REQUEST_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*\{\s*["“”]status["“”]\s*:\s*["“”]need_tool["“”]"#).unwrap());
 
@@ -759,6 +759,10 @@ fn json_tool_request(
     payload: &str,
     allowed: &HashSet<String>,
 ) -> Option<Result<Vec<ToolCallReply>, ToolCallError>> {
+    // 外层围栏里的 Markdown 示例不能再由旧协议的 JSON 修复逻辑剥一层。
+    if !payload.trim_start().starts_with('{') {
+        return None;
+    }
     let Some(mut value) = parse_json(payload) else {
         return TOOL_REQUEST_PREFIX
             .is_match(payload)
@@ -776,256 +780,272 @@ fn json_tool_request(
     Some(replies_from(calls, allowed, "input"))
 }
 
-fn extract_json_tool_calls(
+/// 返回可转发的前缀长度，区分完整的协议候选标记和分片尾部的半截定界符。
+fn text_prefix(
+    markdown: &mut Markdown,
     text: &str,
-    allowed: &HashSet<String>,
-) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
-    let mut fence = None;
-    let mut clean = String::new();
-    let mut replies = Vec::new();
-    let mut copied = 0;
-    for markers in MARKDOWN_FENCE.captures_iter(text) {
-        let span = markers.get(0).unwrap();
-        let ticks = markers.get(1).unwrap().as_str();
-        let info = markers[2].trim();
-        match fence {
-            None => {
-                fence = Some((
-                    span.start(),
-                    span.end(),
-                    ticks,
-                    info.eq_ignore_ascii_case("json"),
-                ))
-            }
-            Some((start, body, opening, json)) if info.is_empty() && ticks.starts_with(opening) => {
-                if json && let Some(calls) = json_tool_request(&text[body..span.start()], allowed) {
-                    replies.extend(calls?);
-                    clean.push_str(&text[copied..start]);
-                    copied = span.end();
-                }
-                fence = None;
-            }
-            _ => {}
+    block_start: Option<usize>,
+    done: bool,
+) -> (usize, bool) {
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if block_start == Some(at) && markdown.prose() && !markdown.at_line_start() {
+            // Quick 的思考隔开了两个正文块。只给解析器一个逻辑行首，不改写正文。
+            markdown.observe("\n");
         }
-    }
-    if let Some((_, body, _, true)) = fence
-        && (TOOL_REQUEST_PREFIX.is_match(&text[body..])
-            || parse_json(&text[body..]).is_some_and(|value| value["status"] == "need_tool"))
-    {
-        return Err(ToolCallError::Incomplete);
-    }
-    clean.push_str(&text[copied..]);
-    if !replies.is_empty() {
-        clean = clean.trim().to_owned();
-    }
-    Ok((clean, replies))
-}
-
-fn extract_tool_calls(
-    text: &str,
-    allowed: &HashSet<String>,
-) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
-    let mut clean = String::new();
-    let mut rest = text;
-    let mut replies = Vec::new();
-    while let Some(start) = rest.find(TOOL_OPEN) {
-        let after_open = start + TOOL_OPEN.len();
-        let payload = &rest[after_open..];
-        let Some(rel_end) = payload.find(TOOL_CLOSE) else {
-            let candidate = payload.trim_start();
-            if candidate.starts_with(['{', '[']) || candidate.starts_with("```") {
-                return Err(ToolCallError::Incomplete);
-            }
+        if markdown.prose()
+            && (rest.starts_with(TOOL_OPEN)
+                || (markdown.at_line_start()
+                    && (rest.starts_with("```") || rest.starts_with("~~~"))))
+        {
+            return (at, true);
+        }
+        if !done && markdown.prose() && TOOL_OPEN.starts_with(rest) {
+            break;
+        }
+        let Some(width) = markdown.literal_width(rest, done) else {
             break;
         };
-        let end = after_open + rel_end;
-        clean.push_str(&rest[..start]);
-        let body = payload[..rel_end].trim_end();
-        let mut envelopes = parse_envelopes(body);
-        // 标签已闭合时，只补全缺失的外层对象，不补写参数值。
-        if envelopes.is_empty()
-            && body.ends_with('}')
-            && let Ok(value) = serde_json::from_str::<Value>(&format!("{body}}}"))
-            && value["name"].is_string()
-            && value["arguments"].is_object()
+        // 缓存中可能已有多段正文，不能把下一段的缩进并入上一段文字。
+        let width = if let Some(next) = block_start
+            && next > at
+            && next < at + width
+            && text[next..].starts_with(' ')
         {
-            envelopes.push(value);
-        }
-        replies.extend(replies_from(envelopes, allowed, "arguments")?);
-        rest = &rest[end + TOOL_CLOSE.len()..];
+            next - at
+        } else {
+            width
+        };
+        markdown.observe(&rest[..width]);
+        at += width;
     }
-    if replies.is_empty() {
-        return Ok((text.to_string(), replies));
+    (at, false)
+}
+
+fn tagged_calls(
+    payload: &str,
+    allowed: &HashSet<String>,
+) -> Result<Vec<ToolCallReply>, ToolCallError> {
+    let body = payload.trim_end();
+    let mut envelopes = parse_envelopes(body);
+    // 标签已闭合时，只补全缺失的外层对象，不补写参数值。
+    if envelopes.is_empty()
+        && body.ends_with('}')
+        && let Ok(value) = serde_json::from_str::<Value>(&format!("{body}}}"))
+        && value["name"].is_string()
+        && value["arguments"].is_object()
+    {
+        envelopes.push(value);
     }
-    clean.push_str(rest);
-    Ok((clean.trim().to_string(), replies))
+    replies_from(envelopes, allowed, "arguments")
 }
 
 fn extract_bare_tool_call(text: &str, allowed: &HashSet<String>) -> Option<Vec<ToolCallReply>> {
-    if allowed.is_empty() {
+    if allowed.is_empty() || !text.trim_start().starts_with(['{', '[']) {
         return None;
     }
-    let mut trimmed = text.trim();
-    if trimmed.starts_with("```")
-        && let Some(nl) = trimmed.find('\n')
+    let calls = parse_envelopes(text);
+    if calls
+        .iter()
+        .any(|call| call.get("arguments").is_none() || call.get("status").is_some())
     {
-        trimmed = trimmed[nl + 1..].trim();
-        if let Some(stripped) = trimmed.strip_suffix("```") {
-            trimmed = stripped.trim();
-        }
-    }
-    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
-        return None;
-    }
-    let calls = parse_envelopes(trimmed);
-    if calls.iter().any(|call| call.get("arguments").is_none()) {
         return None;
     }
     replies_from(calls, allowed, "arguments").ok()
+}
+
+// 兼容旧客户端的独立 JSON 块。文档示例可能也有 name 和 arguments，
+// 因此不在围栏里容错修复参数，也不接受额外字段或嵌套的 tool_calls。
+fn legacy_json_block(payload: &str, allowed: &HashSet<String>) -> Option<Vec<ToolCallReply>> {
+    let call: Value = serde_json::from_str(payload).ok()?;
+    if call.as_object()?.len() != 2 || !call["arguments"].is_object() {
+        return None;
+    }
+    replies_from(vec![call], allowed, "arguments").ok()
 }
 
 pub fn parse_client_tool_calls(
     text: &str,
     allowed: &HashSet<String>,
 ) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
-    parse_tool_reply(text, allowed, true)
+    parse_tool_reply(text, allowed, true, None)
 }
 
 fn parse_tool_reply(
     text: &str,
     allowed: &HashSet<String>,
     allow_bare: bool,
+    block_start: Option<usize>,
 ) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
-    if allow_bare
-        && text.trim_start().starts_with('{')
-        && let Some(calls) = json_tool_request(text, allowed)
-    {
-        return Ok((String::new(), calls?));
+    let mut indent = Markdown::default();
+    indent.observe(&text[..text.len() - text.trim_start().len()]);
+    if allow_bare && indent.prose() {
+        if let Some(calls) = json_tool_request(text, allowed) {
+            return Ok((String::new(), calls?));
+        }
+        if let Some(calls) = extract_bare_tool_call(text, allowed) {
+            return Ok((String::new(), calls));
+        }
     }
-    let (clean, replies) = extract_json_tool_calls(text, allowed)?;
-    if !replies.is_empty() {
-        return Ok((clean, replies));
-    }
-    let (clean, replies) = extract_tool_calls(&clean, allowed)?;
-    if replies.is_empty()
-        && allow_bare
-        && let Some(calls) = extract_bare_tool_call(text, allowed)
-    {
-        return Ok((String::new(), calls));
-    }
-    Ok((clean, replies))
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BridgeMode {
-    Start,
-    Text,
-    Held,
+    let mut markdown = Markdown::default();
+    let mut fences = Vec::new();
+    let mut tags = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let (prefix, _) = text_prefix(
+            &mut markdown,
+            &text[at..],
+            block_start.and_then(|i| i.checked_sub(at)),
+            true,
+        );
+        at += prefix;
+        let rest = &text[at..];
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(payload) = rest.strip_prefix(TOOL_OPEN) {
+            let Some((body, after)) = payload.split_once(TOOL_CLOSE) else {
+                let candidate = payload.trim_start();
+                if candidate.starts_with(['{', '[']) || candidate.starts_with("```") {
+                    return Err(ToolCallError::Incomplete);
+                }
+                break;
+            };
+            let end = text.len() - after.len();
+            tags.push((at..end, body));
+            markdown.observe(&text[at..end]);
+            at = end;
+            continue;
+        }
+
+        // 整块跳过普通围栏，避免再用旧标签或裸参数协议扫描其内部示例。
+        let mut markers = MARKDOWN_FENCE.captures_iter(rest);
+        let opening = markers.next().unwrap();
+        let ticks = &opening[1];
+        let json = opening[2].trim().eq_ignore_ascii_case("json");
+        let body = opening.get(0).unwrap().end();
+        let closing = markers.find(|m| m[2].trim().is_empty() && m[1].starts_with(ticks));
+        let Some(close) = closing else {
+            if json && json_tool_request(&rest[body..], allowed).is_some() {
+                return Err(ToolCallError::Incomplete);
+            }
+            break;
+        };
+        let span = close.get(0).unwrap();
+        if json {
+            let legacy = ticks == "```" && &close[1] == "```";
+            fences.push((at..at + span.end(), &rest[body..span.start()], legacy));
+        }
+        markdown.observe(&rest[..span.end()]);
+        at += span.end();
+    }
+
+    // 从末尾识别连续的工具请求。后面仍有解释或其他代码的示例按原文保留。
+    let mut end = text.len();
+    let mut replies = Vec::new();
+    for (span, payload, legacy) in fences.into_iter().rev() {
+        if !text[span.end..end].trim().is_empty() {
+            break;
+        }
+        if let Some(calls) = json_tool_request(payload, allowed) {
+            replies.extend(calls?.into_iter().rev());
+            end = span.start;
+        } else if legacy
+            && allow_bare
+            && replies.is_empty()
+            && text[..span.start].trim().is_empty()
+            && let Some(calls) = legacy_json_block(payload, allowed)
+        {
+            return Ok((String::new(), calls));
+        } else {
+            break;
+        }
+    }
+    if !replies.is_empty() {
+        replies.reverse();
+        return Ok((text[..end].trim().to_owned(), replies));
+    }
+    if tags.is_empty() {
+        return Ok((text.to_owned(), replies));
+    }
+    let mut clean = String::new();
+    let mut copied = 0;
+    for (span, payload) in tags {
+        clean.push_str(&text[copied..span.start]);
+        replies.extend(tagged_calls(payload, allowed)?);
+        copied = span.end;
+    }
+    clean.push_str(&text[copied..]);
+    Ok((clean.trim().to_owned(), replies))
 }
 
 /// 流式转发助手文本，同时暂存可能包含工具请求的片段。
 pub struct BridgeStream {
     allowed: HashSet<String>,
-    mode: BridgeMode,
+    markdown: Markdown,
     pending: String,
     emitted: bool,
-    line_start: bool,
+    held: bool,
+    block_start: Option<usize>,
 }
 
 impl BridgeStream {
     pub fn new(allowed: HashSet<String>) -> Self {
         Self {
             allowed,
-            mode: BridgeMode::Start,
+            markdown: Markdown::default(),
             pending: String::new(),
             emitted: false,
-            line_start: true,
+            held: false,
+            block_start: None,
         }
     }
 
+    pub(crate) fn reasoning(&mut self) {
+        self.block_start = Some(self.pending.len());
+    }
+
     pub fn push(&mut self, delta: &str) -> Option<String> {
-        if delta.is_empty() {
-            return None;
-        }
         self.pending.push_str(delta);
-        if self.mode == BridgeMode::Held {
+        if delta.is_empty() || self.held {
             return None;
         }
-        if self.mode == BridgeMode::Start {
+        if !self.emitted {
             let lead = self.pending.trim_start();
             if lead.is_empty() {
                 return None;
             }
-            if lead.starts_with('{') || (!self.allowed.is_empty() && lead.starts_with(['[', '`'])) {
-                self.mode = BridgeMode::Held;
+            if lead.starts_with('{') || (!self.allowed.is_empty() && lead.starts_with('[')) {
+                self.held = true;
                 return None;
             }
-            self.mode = BridgeMode::Text;
         }
-        let at = TEXT_MARKERS
-            .iter()
-            .filter_map(|marker| {
-                self.pending.match_indices(marker).find_map(|(at, _)| {
-                    if *marker == TOOL_OPEN {
-                        return Some(at);
-                    }
-                    let before = &self.pending[..at];
-                    let at_line_start = before.rsplit_once('\n').map_or_else(
-                        || self.line_start && before.trim().is_empty(),
-                        |(_, last)| last.trim().is_empty(),
-                    );
-                    at_line_start.then_some(at)
-                })
-            })
-            .min();
-        if let Some(at) = at {
-            let before = self.pending[..at].to_string();
-            self.pending = self.pending[at..].to_string();
-            self.mode = BridgeMode::Held;
-            return self.emit_chunk(&before);
-        }
-        let keep = TEXT_MARKERS
-            .iter()
-            .filter_map(|marker| {
-                (1..marker.len())
-                    .rev()
-                    .find(|n| self.pending.ends_with(&marker[..*n]))
-            })
-            .max()
-            .unwrap_or(0);
-        let split_at = self.pending.len() - keep;
-        if split_at == 0 || !self.pending.is_char_boundary(split_at) {
+        let (at, held) = text_prefix(&mut self.markdown, &self.pending, self.block_start, false);
+        self.held = held;
+        if at == 0 {
             return None;
         }
-        let ready = self.pending[..split_at].to_string();
-        self.pending = self.pending[split_at..].to_string();
-        self.emit_chunk(&ready)
-    }
-
-    fn emit_chunk(&mut self, text: &str) -> Option<String> {
-        if text.is_empty() {
+        if !self.emitted && self.pending[..at].trim().is_empty() {
+            // 连同空白一起保留，让完整围栏的缩进只计算一次。
+            self.markdown = Markdown::default();
             return None;
         }
-        if !self.emitted && text.trim().is_empty() {
-            self.pending = format!("{text}{}", self.pending);
-            return None;
-        }
-        self.line_start = text.rsplit_once('\n').map_or_else(
-            || self.line_start && text.trim().is_empty(),
-            |(_, last)| last.trim().is_empty(),
-        );
+        self.block_start = self.block_start.and_then(|i| i.checked_sub(at));
+        let ready = self.pending[..at].to_string();
+        self.pending.drain(..at);
         self.emitted = true;
-        Some(text.to_string())
+        Some(ready)
     }
 
     pub fn finish(&mut self) -> Result<(Option<String>, Vec<ToolCallReply>), ToolCallError> {
         let rest = std::mem::take(&mut self.pending);
-        let (text, replies) = parse_tool_reply(&rest, &self.allowed, !self.emitted)?;
-        let tail = if !text.trim().is_empty() || (self.emitted && replies.is_empty()) {
-            self.emit_chunk(&text)
-        } else {
-            None
-        };
+        let (text, replies) =
+            parse_tool_reply(&rest, &self.allowed, !self.emitted, self.block_start)?;
+        let tail = (!text.is_empty()
+            && (!text.trim().is_empty() || (self.emitted && replies.is_empty())))
+        .then_some(text);
         Ok((tail, replies))
     }
 }
@@ -1033,6 +1053,145 @@ impl BridgeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REQUEST: &str =
+        "```json\n{\"status\":\"need_tool\",\"calls\":[{\"name\":\"Read\",\"input\":{}}]}\n```";
+    const TAGGED: &str = r#"<client_tool_call>{"name":"Read","arguments":{}}</client_tool_call>"#;
+
+    fn assert_literal(text: &str) {
+        let allowed = [String::from("Read")].into();
+        let expected = (text.to_string(), Vec::new());
+        assert_eq!(parse_client_tool_calls(text, &allowed).unwrap(), expected);
+        for (split, _) in text.char_indices() {
+            let mut bridge = BridgeStream::new(allowed.clone());
+            let mut out = bridge.push(&text[..split]).unwrap_or_default();
+            out.push_str(&bridge.push(&text[split..]).unwrap_or_default());
+            let (tail, calls) = bridge.finish().unwrap();
+            out.push_str(&tail.unwrap_or_default());
+            assert_eq!((out, calls), expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn legacy_tags_in_markdown_are_literal() {
+        for example in [
+            format!("```xml\n{TAGGED}\n```"),
+            format!("示例 `{TAGGED}`。"),
+            format!("    {TAGGED}"),
+            format!("> {TAGGED}"),
+            format!("\\{TAGGED}"),
+            format!("~~~text\n{TAGGED}\n~~~"),
+            "```xml\n<client_tool_call>{}\n```".to_string(),
+        ] {
+            assert_literal(&example);
+        }
+    }
+
+    #[test]
+    fn code_examples_do_not_fall_back_to_bare_tool_calls() {
+        let bare = r#"{"name":"Read","arguments":{}}"#;
+        for example in [
+            format!("```python\n{bare}\n```"),
+            format!("~~~json\n{bare}\n~~~"),
+            format!("````json\n{bare}\n````"),
+            format!("```json\n{bare}"),
+            format!("示例\n```json\n{bare}\n```"),
+            "```json\n{\"status\":\"ok\",\"name\":\"Read\",\"arguments\":{}}\n```".to_string(),
+            "```json\n{\"name\":\"Read\",\"arguments\":{},\"example\":true}\n```".to_string(),
+        ] {
+            assert_literal(&example);
+        }
+    }
+
+    #[test]
+    fn consecutive_tool_fences_keep_order_without_an_empty_text_block() {
+        let input = format!("\r\n  {REQUEST}\n\n{}\n", REQUEST.replace("Read", "Edit"))
+            .replace("```", "~~~");
+        for (split, _) in input.char_indices() {
+            let mut bridge = BridgeStream::new(["Read".into(), "Edit".into()].into());
+            assert!(bridge.push(&input[..split]).is_none());
+            assert!(bridge.push(&input[split..]).is_none());
+            let (text, calls) = bridge.finish().unwrap();
+            assert!(text.is_none());
+            let names: Vec<_> = calls.iter().map(|call| call.name.as_str()).collect();
+            assert_eq!(names, ["Read", "Edit"]);
+        }
+    }
+
+    #[test]
+    fn ordinary_text_splits_are_not_new_fences() {
+        for example in [
+            format!("示例{REQUEST}"),
+            format!("Example: {REQUEST}"),
+            format!("````markdown\n{REQUEST}\n````"),
+            format!("````json\n{REQUEST}\n````"),
+            format!("~~~markdown\n{REQUEST}\n~~~"),
+            format!("    {}", REQUEST.replace('\n', "\n    ")),
+            format!("> {}", REQUEST.replace('\n', "\n> ")),
+            format!("    {}", REQUEST.lines().nth(1).unwrap()),
+            "    {\"name\":\"Read\",\"arguments\":{}}".to_owned(),
+            format!("示例：\n{REQUEST}\n\n以上是示例。"),
+        ] {
+            assert_literal(&example);
+        }
+    }
+
+    fn interleaved(
+        before: &str,
+        after: &str,
+    ) -> Result<(String, Vec<ToolCallReply>), ToolCallError> {
+        let mut bridge = BridgeStream::new([String::from("Read")].into());
+        let mut text = bridge.push(before).unwrap_or_default();
+        bridge.reasoning();
+        bridge.reasoning();
+        for ch in after.chars() {
+            if let Some(ready) = bridge.push(ch.encode_utf8(&mut [0; 4])) {
+                text.push_str(&ready);
+            }
+        }
+        let (tail, calls) = bridge.finish()?;
+        text.push_str(&tail.unwrap_or_default());
+        Ok((text, calls))
+    }
+
+    #[test]
+    fn thinking_separates_prose_from_a_tool_fence_only() {
+        for before in ["正在检查。", "```json\n{\"example\":1}\n```\n正在检查。"] {
+            let (text, calls) = interleaved(before, REQUEST).unwrap();
+            assert_eq!(text, before);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "Read");
+        }
+        let held = "```text\n示例\n```\n正在检查。";
+        let (text, calls) = interleaved(held, &format!("  {REQUEST}")).unwrap();
+        assert_eq!(text, held);
+        assert_eq!(calls.len(), 1);
+        for (before, after) in [
+            ("说明", "正文".to_owned()),
+            ("说明", format!("行内{REQUEST}")),
+            (
+                "说明",
+                "```json\n{\"name\":\"Read\",\"arguments\":{}}\n```".to_owned(),
+            ),
+            ("说明", format!("{REQUEST}\n\n以上是示例。")),
+            ("说明 `", format!("{REQUEST}\n`")),
+            ("````markdown\n", format!("{REQUEST}\n````")),
+            ("```xml\n", format!("{TAGGED}\n```")),
+        ] {
+            assert_eq!(
+                interleaved(before, &after).unwrap(),
+                (format!("{before}{after}"), vec![])
+            );
+        }
+        assert!(matches!(
+            interleaved("说明", &REQUEST.replace("Read", "Unavailable")),
+            Err(ToolCallError::Unavailable)
+        ));
+        assert!(matches!(
+            interleaved("说明", REQUEST.trim_end_matches('`')),
+            Err(ToolCallError::Incomplete)
+        ));
+    }
 
     #[test]
     fn json_stream_keeps_markdown_and_decodes_write_input() {

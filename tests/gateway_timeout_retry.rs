@@ -9,6 +9,7 @@ use axum::{
     body::Bytes,
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use quick::{account, complete, receive, send};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,72 @@ async fn accept_turn(listener: &TcpListener) -> (WebSocketStream<TcpStream>, Val
         }
     }
     panic!("socket closed before user_message");
+}
+
+async fn check_tool_screenshots(
+    client: &reqwest::Client,
+    url: &str,
+    ws: &TcpListener,
+    uploads: &Mutex<Vec<Bytes>>,
+) {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for n in 1..=3 {
+        let id = format!("shot-{n}");
+        calls.push(json!({"type":"tool_use","id":id,"name":"Read","input":{}}));
+        results.push(json!({"type":"tool_result","tool_use_id":id,"content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png",
+                "data":B64.encode(format!("fixture-{n}"))}}
+        ]}));
+    }
+    let request = client
+        .post(url)
+        .bearer_auth("fixture-key")
+        .json(&json!({
+            "model":"smart", "max_tokens":1024, "messages":[
+                {"role":"user","content":"Review the screenshots."},
+                {"role":"assistant","content":calls},
+                {"role":"user","content":results}
+            ]
+        }))
+        .send();
+    let upstream = async {
+        let (mut first, original) = accept_turn(ws).await;
+        send(&mut first, "error", json!({"code":"FrameTooLarge"})).await;
+        let (mut next, resized) = accept_turn(ws).await;
+        assert_eq!(resized["thread_id"], original["thread_id"]);
+        assert_eq!(resized["attachments"], original["attachments"]);
+        send(&mut next, "text_delta", json!({"text":"Ready"})).await;
+        complete(&mut next).await;
+        original
+    };
+    let (response, frame) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request, upstream)
+    })
+    .await
+    .unwrap();
+    response.unwrap().error_for_status().unwrap();
+    let uploaded = uploads.lock().unwrap();
+    assert_eq!(
+        uploaded.len(),
+        3,
+        "frame retry must reuse the three uploads"
+    );
+    assert_eq!(frame["attachments"].as_array().unwrap().len(), 3);
+    let prompt = frame["text"].as_str().unwrap();
+    assert!(!prompt.contains("base64"));
+    for (index, bytes) in uploaded.iter().enumerate() {
+        let n = index + 1;
+        assert_eq!(bytes.as_ref(), format!("fixture-{n}").as_bytes());
+        let image = &frame["attachments"][index];
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["mimeType"], "image/png");
+        assert_eq!(image["name"], format!("image_{n}.png"));
+        assert_eq!(image["contentSha256"], hex::encode(Sha256::digest(bytes)));
+        assert!(prompt.contains(&format!(
+            "(call_id=shot-{n}, name=Read): [image: attached file image_{n}.png]"
+        )));
+    }
 }
 
 #[tokio::test]
@@ -102,6 +169,7 @@ async fn desktop_retries_large_tool_result_on_original_thread_only_after_confirm
         .build()
         .unwrap();
     let url = format!("http://{}/claude-desktop/v1/messages", server.addr);
+    check_tool_screenshots(&client, &url, &ws, &uploads).await;
     let document = "文".repeat(31_360);
     assert_eq!(document.len(), 94_080);
 

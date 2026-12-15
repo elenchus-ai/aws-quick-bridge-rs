@@ -2,6 +2,7 @@
 
 mod decision;
 
+use crate::markdown::Markdown;
 use crate::toolbridge::ToolCallReply;
 use decision::Decision;
 use regex::Regex;
@@ -80,11 +81,6 @@ impl ReplyMarkup {
         while !rest.is_empty() {
             let bytes = rest.as_bytes();
             let width = match bytes[0] {
-                b'`' | b'~' => self.markdown.delimiter(rest, done),
-                b'\\' if self.markdown.prose() => match bytes.get(1) {
-                    Some(next) => Some(1 + usize::from(next.is_ascii_punctuation())),
-                    None => done.then_some(1),
-                },
                 b'<' if self.markdown.prose() => {
                     let Some((width, rendered)) = block(rest, done, &mut self.closing_search)
                     else {
@@ -123,12 +119,7 @@ impl ReplyMarkup {
                     }
                     Some(width)
                 }
-                _ => Some(
-                    rest.char_indices()
-                        .skip(1)
-                        .find(|&(_, ch)| matches!(ch, '\n' | '`' | '~' | '\\' | '<' | '['))
-                        .map_or(rest.len(), |(at, _)| at),
-                ),
+                _ => self.markdown.literal_width(rest, done),
             };
             let Some(width) = width else { break };
             let literal = &rest[..width];
@@ -138,88 +129,6 @@ impl ReplyMarkup {
         }
         self.pending.drain(..self.pending.len() - rest.len());
         ready
-    }
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum Code {
-    #[default]
-    None,
-    Span(usize),
-    Fence(u8, usize),
-}
-
-enum Line {
-    Indent(usize),
-    Text,
-    Literal,
-}
-
-struct Markdown {
-    code: Code,
-    line: Line,
-}
-
-impl Default for Markdown {
-    fn default() -> Self {
-        Self {
-            code: Code::None,
-            line: Line::Indent(0),
-        }
-    }
-}
-
-impl Markdown {
-    fn prose(&self) -> bool {
-        self.code == Code::None && !matches!(self.line, Line::Literal)
-    }
-
-    fn observe(&mut self, text: &str) {
-        let line = if let Some((_, tail)) = text.rsplit_once('\n') {
-            self.line = Line::Indent(0);
-            tail
-        } else {
-            text
-        };
-        if let Line::Indent(indent) = self.line {
-            let spaces = line.bytes().take_while(|&b| b == b' ').count();
-            self.line = if indent + spaces >= 4 || line[spaces..].starts_with(['\t', '>']) {
-                Line::Literal
-            } else if line[spaces..].trim_end_matches('\r').is_empty() {
-                Line::Indent(indent + spaces)
-            } else {
-                Line::Text
-            };
-        }
-    }
-
-    fn delimiter(&mut self, text: &str, done: bool) -> Option<usize> {
-        let marker = text.as_bytes()[0];
-        let at_line_start = matches!(self.line, Line::Indent(_));
-        if matches!(self.line, Line::Literal) || (marker == b'~' && !at_line_start) {
-            return Some(1);
-        }
-        let run = text.bytes().take_while(|&byte| byte == marker).count();
-        if run == text.len() && !done {
-            return None;
-        }
-        match self.code {
-            Code::None if at_line_start && run >= 3 => self.code = Code::Fence(marker, run),
-            Code::None if marker == b'`' => self.code = Code::Span(run),
-            Code::Span(width) if marker == b'`' && run == width => self.code = Code::None,
-            Code::Fence(open, width) if at_line_start && marker == open && run >= width => {
-                let tail = &text[run..];
-                let line = tail.split_once('\n').map(|(line, _)| line);
-                if line.unwrap_or(tail).trim().is_empty() {
-                    if line.is_none() && !done {
-                        return None;
-                    }
-                    self.code = Code::None;
-                }
-            }
-            _ => {}
-        }
-        Some(run)
     }
 }
 
