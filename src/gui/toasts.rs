@@ -6,8 +6,8 @@ use super::BridgeApp;
 use super::components::Theme;
 use super::motion::{self, MultiSpringState, SpringConfig};
 use gpui::{
-    AnyElement, Context, MouseExitEvent, Pixels, SharedString, Transformation, Window, canvas, div,
-    prelude::*, px, radians,
+    AnyElement, Context, Hsla, MouseExitEvent, Pixels, SharedString, Transformation, Window,
+    canvas, div, prelude::*, px, radians, rgb,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -16,9 +16,8 @@ use text::ToastTextState;
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 const MAX_TOASTS: usize = 12;
-const STACK_BACK_LAYERS: usize = 2;
-const STACK_OFFSET: f32 = 7.0;
-const STACK_INSET: f32 = 5.0;
+const STACK_OFFSET: f32 = 4.0;
+const STACK_INSET: f32 = 10.0;
 const REFLOW_STAGGER: Duration = Duration::from_millis(32);
 const MAX_REFLOW_DELAY: Duration = Duration::from_millis(160);
 const REFLOW_SPRING: SpringConfig = SpringConfig {
@@ -27,17 +26,82 @@ const REFLOW_SPRING: SpringConfig = SpringConfig {
 };
 const EXPANDED_GAP: Pixels = px(9.0);
 const SHADOW_PADDING: Pixels = px(12.0);
-const HORIZONTAL_PADDING: Pixels = px(10.0);
-const VERTICAL_PADDING: Pixels = px(10.0);
-const CARD_BORDER: Pixels = px(1.0);
-const CONTENT_GAP: Pixels = px(7.0);
+const LEFT_PADDING: Pixels = px(15.0);
+const RIGHT_PADDING: Pixels = px(10.0);
+const VERTICAL_PADDING: Pixels = px(11.0);
+const CONTENT_GAP: Pixels = px(9.0);
 const ICON_SIZE: Pixels = px(16.0);
-const CLOSE_SIZE: f32 = 28.0;
-const CLOSE_INSET: f32 = 4.0;
-const CLOSE_SPACE: Pixels = px(CLOSE_INSET + CLOSE_SIZE);
-const TOGGLE_HEIGHT: Pixels = px(20.0);
+const ACTION_SIZE: Pixels = px(30.0);
+const ACTION_RADIUS: Pixels = px(9.0);
+const TOGGLE_WIDTH: Pixels = px(58.0);
+const CARD_RADIUS: Pixels = px(13.0);
+const PREVIEW_LINES: f32 = 3.0;
 const MAX_CARD_HEIGHT: Pixels = px(212.0);
-const MIN_CARD_HEIGHT: Pixels = px(49.0);
+const MIN_CARD_HEIGHT: Pixels = px(52.0);
+
+#[derive(Clone, Copy)]
+struct ActionColors {
+    bg: Hsla,
+    fg: Hsla,
+    hover_bg: Hsla,
+    hover_fg: Hsla,
+}
+
+#[derive(Clone, Copy)]
+struct ToastColors {
+    layers: [Hsla; 3],
+    border: Hsla,
+    title: Hsla,
+    body: Hsla,
+    highlight: Hsla,
+    toggle: ActionColors,
+    dismiss: ActionColors,
+}
+
+impl ToastColors {
+    fn for_theme(theme: Theme) -> Self {
+        let light = Theme::light();
+        let blend = |day, night| motion::lerp_hsla(day, rgb(night).into(), theme.darkness);
+        let face = blend(light.bg_card, 0x303030);
+        // 操作按钮和卡片的底色不同，切换主题时分别保证文字对比度。
+        let action = |day_bg, day_fg, [bg, fg, hover_bg, hover_fg]: [u32; 4]| {
+            let bg = blend(day_bg, bg);
+            let hover_bg = blend(motion::lerp_hsla(day_bg, day_fg, 0.08), hover_bg);
+            let hover_fg = blend(
+                motion::lerp_hsla(day_fg, light.text_primary, 0.25),
+                hover_fg,
+            );
+            ActionColors {
+                bg,
+                fg: Theme::readable_text(blend(day_fg, fg), bg),
+                hover_bg,
+                hover_fg: Theme::readable_text(hover_fg, hover_bg),
+            }
+        };
+        Self {
+            layers: [
+                face,
+                blend(rgb(0xcfcfd2).into(), 0x595959),
+                // 主卡阴影也会压暗中间层，底层再深一些以保留可见的明暗差。
+                blend(rgb(0xa9a9ae).into(), 0x424242),
+            ],
+            border: light.border_subtle.opacity(1.0 - theme.darkness),
+            title: Theme::readable_text(blend(light.text_primary, 0xfafafa), face),
+            body: Theme::readable_text(blend(light.text_muted, 0xbebebe), face),
+            highlight: theme.accent.opacity(0.30),
+            toggle: action(
+                light.blue_soft,
+                light.blue_text,
+                [0xfafafa, 0x222222, 0xe3e3e3, 0x000000],
+            ),
+            dismiss: action(
+                light.red_soft,
+                light.red_text,
+                [0x352525, 0xff7066, 0x502e2a, 0xff9b91],
+            ),
+        }
+    }
+}
 
 pub(super) fn gateway_start_failure(port: u16, error: &anyhow::Error) -> (String, String) {
     if error.downcast_ref::<io::Error>().map(io::Error::kind) == Some(io::ErrorKind::AddrInUse) {
@@ -161,34 +225,46 @@ impl ToastQueue {
 
 #[derive(Clone, Copy)]
 struct ToastLayout {
+    text_width: Pixels,
     text_height: Pixels,
     has_toggle: bool,
     text_clipped: bool,
 }
 
 impl ToastLayout {
-    fn new(full_text_height: Pixels, expanded: bool) -> Self {
-        let preview_height = text::LINE_HEIGHT * 3.0;
+    fn new(
+        width: Pixels,
+        is_error: bool,
+        expanded: bool,
+        measure: impl Fn(Pixels) -> Pixels,
+    ) -> Self {
+        let mut text_width = width - LEFT_PADDING - RIGHT_PADDING - CONTENT_GAP - ACTION_SIZE;
+        if is_error {
+            text_width -= ICON_SIZE + CONTENT_GAP;
+        }
+        let preview_height = text::LINE_HEIGHT * PREVIEW_LINES;
+        let mut full_text_height = measure(text_width);
+        let has_toggle = full_text_height > preview_height;
+        // 先按没有展开按钮的宽度判断是否溢出，再按实际的文字列宽换行。
+        if has_toggle {
+            text_width -= TOGGLE_WIDTH + CONTENT_GAP;
+            full_text_height = measure(text_width);
+        }
         let limit = if expanded {
-            MAX_CARD_HEIGHT - TOGGLE_HEIGHT - (VERTICAL_PADDING + CARD_BORDER) * 2.0
+            MAX_CARD_HEIGHT - VERTICAL_PADDING * 2.0
         } else {
             preview_height
         };
         Self {
+            text_width,
             text_height: full_text_height.min(limit),
-            has_toggle: full_text_height > preview_height,
+            has_toggle,
             text_clipped: full_text_height > limit,
         }
     }
 
     fn card_height(self) -> Pixels {
-        let toggle_height = if self.has_toggle {
-            TOGGLE_HEIGHT
-        } else {
-            px(0.0)
-        };
-        (self.text_height + toggle_height + (VERTICAL_PADDING + CARD_BORDER) * 2.0)
-            .max(MIN_CARD_HEIGHT)
+        (self.text_height + VERTICAL_PADDING * 2.0).max(MIN_CARD_HEIGHT)
     }
 }
 
@@ -198,6 +274,39 @@ struct ToastLayer {
     height: Pixels,
     position: [f32; 3],
     content: AnyElement,
+}
+
+struct ToastFrame {
+    inset: Pixels,
+    top: Pixels,
+    height: Pixels,
+    background: Hsla,
+    opacity: f32,
+    body_opacity: f32,
+}
+
+impl ToastFrame {
+    fn new(
+        [expanded_y, stacked_y, front_height]: [f32; 3],
+        height: Pixels,
+        progress: f32,
+        [face, middle, back]: [Hsla; 3],
+    ) -> Self {
+        let stacked = 1.0 - progress;
+        let rank = (stacked_y / STACK_OFFSET).max(0.0);
+        let depth = rank.min(2.0) * stacked;
+        // 背卡使用不透明的灰阶，避免底下的页面文字和阴影透过薄边。
+        let resting_color =
+            motion::lerp_hsla(motion::lerp_hsla(face, middle, rank), back, rank - 1.0);
+        Self {
+            inset: px(STACK_INSET * depth),
+            top: px(STACK_OFFSET * depth + expanded_y * progress).max(-SHADOW_PADDING / 2.0),
+            height: (px(front_height) * stacked + height * progress).min(MAX_CARD_HEIGHT),
+            background: motion::lerp_hsla(resting_color, face, progress),
+            opacity: 1.0 - (rank - 2.0).clamp(0.0, 1.0) * stacked,
+            body_opacity: 1.0 - rank.min(1.0) * stacked,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -298,6 +407,7 @@ impl BridgeApp {
 
     fn toast_content(
         t: Theme,
+        colors: ToastColors,
         toast: &Toast,
         layout: ToastLayout,
         window: &mut Window,
@@ -306,115 +416,125 @@ impl BridgeApp {
         let id = toast.id;
         let closing = toast.closing.is_some();
         let text_state = ToastTextState::for_toast(id, window, cx);
-        let (icon, color) = if toast.is_error {
-            ("icons/danger-circle-bold.svg", t.red_text)
-        } else {
-            ("icons/check-circle-bold.svg", t.green_text)
-        };
+        let close = colors.dismiss;
+        let dismiss = div()
+            .id(("toast-dismiss", id))
+            .size(ACTION_SIZE)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(ACTION_RADIUS)
+            .bg(close.bg)
+            .text_color(close.fg)
+            .child(text::action_label("×", px(21.0), window))
+            .when(!closing, |button| {
+                button
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover(move |style| style.bg(close.hover_bg).text_color(close.hover_fg))
+                    .when(t.keyboard_focus, |button| {
+                        button.focus(move |style| {
+                            style
+                                .bg(close.hover_bg)
+                                .text_color(close.hover_fg)
+                                .underline()
+                        })
+                    })
+                    .tooltip(Self::text_tooltip(t, "关闭通知"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_toasts(cx, |toasts| toasts.dismiss(id, Instant::now()));
+                        cx.stop_propagation();
+                    }))
+            });
+
+        let text = div()
+            .w(layout.text_width)
+            .flex_shrink_0()
+            .child(text_state.render(toast, layout, colors, window));
+        let actions = div()
+            .flex()
+            .flex_shrink_0()
+            .gap(CONTENT_GAP)
+            .when(layout.has_toggle, |actions| {
+                let toggle = colors.toggle;
+                let arrow = Self::raw_icon("icons/alt-arrow-down-bold.svg", 12.0, toggle.fg)
+                    .group_hover("toast-toggle", move |style| {
+                        style.text_color(toggle.hover_fg)
+                    })
+                    .when(toast.expanded, |icon| {
+                        icon.with_transformation(Transformation::rotate(radians(
+                            std::f32::consts::PI,
+                        )))
+                    });
+                let label = if toast.expanded { "收起" } else { "展开" };
+                // 展开长消息后操作区留在预览时的位置，方便原地收起。
+                actions
+                    .mt((text::LINE_HEIGHT * PREVIEW_LINES - ACTION_SIZE) / 2.0)
+                    .child(
+                        div()
+                            .id(("toast-toggle", id))
+                            .w(TOGGLE_WIDTH)
+                            .h(ACTION_SIZE)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(3.0))
+                            .rounded(ACTION_RADIUS)
+                            .bg(toggle.bg)
+                            .text_color(toggle.fg)
+                            .child(text::action_label(label, px(12.0), window))
+                            .child(arrow)
+                            .when(!closing, |button| {
+                                button
+                                    .group("toast-toggle")
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .hover(move |style| {
+                                        style.bg(toggle.hover_bg).text_color(toggle.hover_fg)
+                                    })
+                                    .when(t.keyboard_focus, |button| {
+                                        button.focus(|style| style.underline())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        text_state.reset_scroll();
+                                        this.update_toasts(cx, |toasts| {
+                                            toasts.toggle_expanded(id, Instant::now())
+                                        });
+                                        cx.stop_propagation();
+                                    }))
+                            }),
+                    )
+            })
+            .child(dismiss);
+
         div()
-            .relative()
             .size_full()
             .flex()
-            .items_start()
+            .items_center()
+            .when(layout.has_toggle, |row| row.items_start())
             .gap(CONTENT_GAP)
-            .pl(HORIZONTAL_PADDING)
-            .pr(CLOSE_SPACE + CONTENT_GAP)
+            .pl(LEFT_PADDING)
+            .pr(RIGHT_PADDING)
             .py(VERTICAL_PADDING)
-            .child(
-                div()
-                    .mt((text::LINE_HEIGHT - ICON_SIZE) / 2.0)
-                    .flex_shrink_0()
-                    .child(Self::icon(icon, f32::from(ICON_SIZE), color)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(text_state.render(toast, layout, t, window))
-                    .when(layout.has_toggle, |body| {
-                        body.child(
-                            div()
-                                .id(("toast-toggle", id))
-                                .h(TOGGLE_HEIGHT)
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .text_color(t.text_muted)
-                                .child(text::toggle_label(
-                                    if toast.expanded { "收起" } else { "展开" },
-                                    window,
-                                ))
-                                .child(
-                                    Self::raw_icon(
-                                        "icons/alt-arrow-down-bold.svg",
-                                        10.0,
-                                        t.text_muted,
-                                    )
-                                    .group_hover("toast-toggle", move |style| {
-                                        style.text_color(t.accent_text)
-                                    })
-                                    .when(
-                                        toast.expanded,
-                                        |icon| {
-                                            icon.with_transformation(Transformation::rotate(
-                                                radians(std::f32::consts::PI),
-                                            ))
-                                        },
-                                    ),
-                                )
-                                .when(!closing, |button| {
-                                    button
-                                        .group("toast-toggle")
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .hover(move |style| style.text_color(t.accent_text))
-                                        .when(t.keyboard_focus, |button| {
-                                            button.focus(|style| style.underline())
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            text_state.reset_scroll();
-                                            this.update_toasts(cx, |toasts| {
-                                                toasts.toggle_expanded(id, Instant::now())
-                                            });
-                                            cx.stop_propagation();
-                                        }))
-                                }),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id(("toast-dismiss", id))
-                    .absolute()
-                    .top(px(CLOSE_INSET))
-                    .right(px(CLOSE_INSET))
-                    .size(px(CLOSE_SIZE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .text_size(px(20.0))
-                    .line_height(px(23.0))
-                    .text_color(t.text_muted)
-                    .child("×")
-                    .when(!closing, |button| {
-                        button
-                            .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .hover(move |style| style.bg(t.bg_hover).text_color(t.text_primary))
-                            .focus(move |style| style.bg(t.bg_hover))
-                            .tooltip(Self::text_tooltip(t, "关闭通知"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_toasts(cx, |toasts| toasts.dismiss(id, Instant::now()));
-                                cx.stop_propagation();
-                            }))
-                    }),
-            )
+            .when(toast.is_error, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .when(layout.has_toggle, |icon| {
+                            icon.mt((text::LINE_HEIGHT - ICON_SIZE) / 2.0)
+                        })
+                        .child(Self::icon(
+                            "icons/danger-circle-bold.svg",
+                            f32::from(ICON_SIZE),
+                            close.fg,
+                        )),
+                )
+            })
+            .child(text)
+            .child(actions)
             .into_any_element()
     }
 
@@ -427,10 +547,11 @@ impl BridgeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let now = motion::frame_time(window);
+        let colors = ToastColors::for_theme(t);
         let target = if compact {
-            [200.0, 16.0]
+            [296.0, 16.0]
         } else {
-            [208.0, 26.0]
+            [320.0, 26.0]
         };
         let ([width, right], resizing) =
             window.with_global_id("toast-width".into(), |id, window| {
@@ -454,18 +575,15 @@ impl BridgeApp {
             motion::request_frame(window);
         }
         let (width, right) = (px(width), px(right));
-        let text_width = width
-            - (CARD_BORDER + CONTENT_GAP) * 2.0
-            - HORIZONTAL_PADDING
-            - ICON_SIZE
-            - CLOSE_SPACE;
         let available_height = (window.viewport_size().height - top).max(px(0.0));
         let items: Vec<_> = toasts
             .items
             .iter()
             .map(|toast| {
-                let height = text::measure_height(toast, t, text_width, window);
-                (toast, ToastLayout::new(height, toast.expanded))
+                let layout = ToastLayout::new(width, toast.is_error, toast.expanded, |width| {
+                    text::measure_height(toast, colors, width, window)
+                });
+                (toast, layout)
             })
             .collect();
         let (positions, moving) = window.with_global_id("toast-positions".into(), |id, window| {
@@ -488,7 +606,7 @@ impl BridgeApp {
                 closing: toast.closing.is_some(),
                 height: layout.card_height(),
                 position,
-                content: Self::toast_content(t, toast, layout, window, cx),
+                content: Self::toast_content(t, colors, toast, layout, window, cx),
             })
             .collect();
         let hovered = toasts.hovered_at.is_some();
@@ -539,48 +657,59 @@ impl BridgeApp {
                 SpringConfig::SNAPPY,
                 move |progress| {
                     let progress = progress.clamp(0.0, 1.0);
-                    let stacked = 1.0 - progress;
                     let mut content_height = px(0.0);
                     let cards: Vec<_> = layers
                         .into_iter()
                         .rev()
                         .map(|layer| {
-                            let [expanded_y, stacked_y, front_height] = layer.position;
-                            let rank = stacked_y / STACK_OFFSET;
-                            let depth = rank.clamp(0.0, STACK_BACK_LAYERS as f32);
-                            let inset = SHADOW_PADDING + px(STACK_INSET * depth * stacked);
-                            let y = px(STACK_OFFSET * depth * stacked + expanded_y * progress)
-                                .max(-SHADOW_PADDING / 2.0);
-                            let card_height = (px(front_height) * stacked
-                                + layer.height * progress)
-                                .min(MAX_CARD_HEIGHT);
-                            let card_alpha =
-                                1.0 - (rank - STACK_BACK_LAYERS as f32).clamp(0.0, 1.0) * stacked;
-                            let body_alpha = 1.0 - rank.clamp(0.0, 1.0) * stacked;
-                            content_height = content_height.max(y + card_height);
+                            let frame = ToastFrame::new(
+                                layer.position,
+                                layer.height,
+                                progress,
+                                colors.layers,
+                            );
+                            let inset = SHADOW_PADDING + frame.inset;
+                            content_height = content_height.max(frame.top + frame.height);
                             let card = div()
                                 .absolute()
-                                .top(SHADOW_PADDING + y)
+                                .top(SHADOW_PADDING + frame.top)
                                 .left(inset)
                                 .right(inset)
-                                .h(card_height)
+                                .h(frame.height)
                                 .child(
-                                    Self::card(t)
-                                        .p(px(0.0))
+                                    div()
                                         .size_full()
+                                        .rounded(CARD_RADIUS)
+                                        .bg(frame.background)
                                         .overflow_hidden()
-                                        .shadow_sm()
-                                        .opacity(card_alpha)
-                                        .when(card_alpha > 0.0, |card| {
+                                        .opacity(frame.opacity)
+                                        .when(frame.opacity > 0.0, |card| {
                                             card.block_mouse_except_scroll()
                                         })
-                                        .when(body_alpha > 0.0, |card| {
-                                            card.child(
-                                                div()
-                                                    .size_full()
-                                                    .opacity(body_alpha)
-                                                    .child(layer.content),
-                                            )
+                                        .when(frame.body_opacity > 0.0, |card| {
+                                            // 描边独立于文字布局，浅深切换时保持换行和命中区域不变。
+                                            card.shadow_sm()
+                                                .when(colors.border.a > 0.0, |card| {
+                                                    card.child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .rounded(CARD_RADIUS)
+                                                            .border_1()
+                                                            .border_color(
+                                                                colors
+                                                                    .border
+                                                                    .opacity(frame.body_opacity),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w(width)
+                                                        .h(layer.height)
+                                                        .opacity(frame.body_opacity)
+                                                        .child(layer.content),
+                                                )
                                         }),
                                 );
                             motion::slide_fade_from_right(("toast", layer.id), layer.closing, card)
@@ -596,7 +725,11 @@ impl BridgeApp {
                             div()
                                 .id("toast-scroll")
                                 .size_full()
-                                .when(content_height > height, |scroll| scroll.overflow_y_scroll())
+                                .when(content_height > height, |scroll| {
+                                    scroll
+                                        .overflow_y_scroll()
+                                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                })
                                 .child(div().relative().h(content_height).w_full().children(cards)),
                         )
                         // 悬浮命中在卡片上方，通知拦截点击时仍能展开整个堆栈。
@@ -644,6 +777,103 @@ mod tests {
     }
 
     #[test]
+    fn light_toasts_follow_the_card_and_action_colors_and_keep_the_dark_palette() {
+        let theme = Theme::light();
+        let light = ToastColors::for_theme(theme);
+        let [face, middle, back] = light.layers;
+        assert_eq!(face, theme.bg_card);
+        assert_eq!(light.border, theme.border_subtle);
+        assert!(middle.l < face.l);
+        assert!(middle.l - back.l > 0.10);
+        assert_eq!(light.title, theme.text_primary);
+        assert_eq!(light.body, theme.text_muted);
+        assert_eq!(
+            (light.toggle.bg, light.toggle.fg),
+            (theme.blue_soft, theme.blue_text)
+        );
+        assert_eq!(
+            (light.dismiss.bg, light.dismiss.fg),
+            (theme.red_soft, theme.red_text)
+        );
+        for action in [light.toggle, light.dismiss] {
+            assert!(action.hover_fg.l < action.fg.l);
+            assert!(action.hover_bg.l < action.bg.l);
+        }
+
+        let dark = ToastColors::for_theme(Theme::dark());
+        assert_eq!(
+            dark.layers,
+            [0x303030, 0x595959, 0x424242].map(|c| rgb(c).into())
+        );
+        assert_eq!(dark.border.a, 0.0);
+        assert_eq!(dark.title, Hsla::from(rgb(0xfafafa)));
+        assert_eq!(dark.body, Hsla::from(rgb(0xbebebe)));
+    }
+
+    #[test]
+    fn collapsed_stack_shows_only_two_solid_tapered_edges_behind_the_front() {
+        for theme in [Theme::light(), Theme::dark()] {
+            let palette = ToastColors::for_theme(theme).layers;
+            let frame = |rank: f32, progress| {
+                ToastFrame::new(
+                    [rank * 85.0, rank * STACK_OFFSET, 52.0],
+                    px(76.0),
+                    progress,
+                    palette,
+                )
+            };
+            for (index, color) in palette.into_iter().enumerate() {
+                let rank = index as f32;
+                let layer = frame(rank, 0.0);
+                assert_eq!(layer.inset, px(10.0 * rank));
+                assert_eq!(layer.top, px(4.0 * rank));
+                assert_eq!(layer.height, px(52.0));
+                assert_eq!(layer.background, color);
+                assert_eq!(layer.opacity, 1.0);
+                assert_eq!(layer.body_opacity, f32::from(index == 0));
+            }
+            assert_eq!(frame(3.0, 0.0).opacity, 0.0);
+            let moving = frame(2.0, 0.5);
+            assert_eq!(moving.inset, px(10.0));
+            assert_eq!(moving.top, px(89.0));
+            assert_eq!(moving.height, px(64.0));
+            assert_eq!(moving.body_opacity, 0.5);
+            assert_eq!(
+                moving.background,
+                motion::lerp_hsla(palette[2], palette[0], 0.5)
+            );
+            for rank in 1..=3 {
+                let expanded = frame(rank as f32, 1.0);
+                assert_eq!(expanded.inset, px(0.0));
+                assert_eq!(expanded.top, px(85.0 * rank as f32));
+                assert_eq!(expanded.height, px(76.0));
+                assert_eq!(expanded.background, palette[0]);
+                assert_eq!(expanded.opacity, 1.0);
+                assert_eq!(expanded.body_opacity, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn message_column_reserves_only_visible_actions_and_rewraps_with_the_toggle() {
+        for width in [px(296.0), px(320.0)] {
+            for error in [false, true] {
+                let full_width = width - px(if error { 89.0 } else { 64.0 });
+                let short = ToastLayout::new(width, error, false, |_| text::LINE_HEIGHT);
+                assert_eq!(short.text_width, full_width);
+                assert_eq!(short.card_height(), px(52.0));
+                assert!(!short.has_toggle);
+                let long = ToastLayout::new(width, error, true, |column| {
+                    text::LINE_HEIGHT * if column == full_width { 4.0 } else { 6.0 }
+                });
+                assert!(long.has_toggle);
+                assert_eq!(long.text_width, full_width - px(67.0));
+                assert_eq!(long.text_height, text::LINE_HEIGHT * 6.0);
+            }
+        }
+    }
+
+    #[test]
     fn closing_a_toast_reflows_its_successors_with_individual_delays_and_bounces() {
         let now = Instant::now();
         let mut toasts = ToastQueue::default();
@@ -659,7 +889,10 @@ mod tests {
                 .iter()
                 .map(|toast| {
                     let lines = if toast.content.is_some() { 2.0 } else { 1.0 };
-                    (toast, ToastLayout::new(text::LINE_HEIGHT * lines, false))
+                    let layout = ToastLayout::new(px(320.0), toast.is_error, false, |_| {
+                        text::LINE_HEIGHT * lines
+                    });
+                    (toast, layout)
                 })
                 .collect();
             positions.advance(&items, at, 0.25, reduced_motion)
@@ -670,7 +903,8 @@ mod tests {
         let closed_at = now + Duration::from_secs(1);
         assert!(toasts.dismiss(dismissed, closed_at));
         assert_eq!(draw(&toasts, closed_at, false), (initial.clone(), true));
-        let final_y = [58.0, 116.0, 174.0];
+        let step = f32::from(MIN_CARD_HEIGHT + EXPANDED_GAP);
+        let final_y = [step, step * 2.0, step * 3.0];
         let mut started_at = [None; 3];
         let mut overshot = [false; 3];
         let mut settled = false;
@@ -710,7 +944,7 @@ mod tests {
                 .iter()
                 .map(|position| position[0])
                 .collect::<Vec<_>>(),
-            [0.0, 58.0, 116.0]
+            [0.0, step, step * 2.0]
         );
         assert!(!moving);
     }
@@ -738,18 +972,19 @@ mod tests {
 
     #[test]
     fn long_text_has_a_three_line_preview_and_a_capped_expanded_height() {
+        let layout = |height, expanded| ToastLayout::new(px(320.0), false, expanded, |_| height);
         let three_lines = text::LINE_HEIGHT * 3.0;
-        assert!(!ToastLayout::new(three_lines, false).has_toggle);
+        assert!(!layout(three_lines, false).has_toggle);
 
         let four_lines = text::LINE_HEIGHT * 4.0;
-        let preview = ToastLayout::new(four_lines, false);
+        let preview = layout(four_lines, false);
         assert!(preview.has_toggle && preview.text_clipped);
         assert_eq!(preview.text_height, three_lines);
-        let expanded = ToastLayout::new(four_lines, true);
+        let expanded = layout(four_lines, true);
         assert!(expanded.has_toggle && !expanded.text_clipped);
         assert_eq!(expanded.text_height, four_lines);
 
-        let long = ToastLayout::new(text::LINE_HEIGHT * 100.0, true);
+        let long = layout(text::LINE_HEIGHT * 100.0, true);
         assert!(long.text_clipped);
         assert_eq!(long.card_height(), MAX_CARD_HEIGHT);
     }

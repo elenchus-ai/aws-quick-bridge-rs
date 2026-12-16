@@ -77,7 +77,7 @@ impl AccountImportInput {
         let index = layout
             .index_for_position(position)
             .unwrap_or_else(|index| index);
-        Some(index.min(self.text.len()))
+        Some(self.text.floor_char_boundary(index.min(self.text.len())))
     }
 
     fn previous_char(&self) -> usize {
@@ -222,7 +222,8 @@ fn utf8_range(text: &str, range: Range<usize>) -> Range<usize> {
         }
         text.len()
     };
-    offset(range.start)..offset(range.end)
+    let (start, end) = (range.start.min(range.end), range.start.max(range.end));
+    offset(start)..offset(end)
 }
 
 fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {

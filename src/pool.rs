@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use usage_stats::UsageStore;
 #[cfg(feature = "gui")]
@@ -63,6 +64,26 @@ pub struct AccountRuntime {
     pub quota: Option<UsageReport>,
     pub quota_error: Option<String>,
     pub quota_updated_at: Option<DateTime<Utc>>,
+}
+
+impl AccountRuntime {
+    fn new(record: AccountRecord) -> Self {
+        let health = if record.enabled {
+            AccountHealth::Healthy
+        } else {
+            AccountHealth::Disabled
+        };
+        Self {
+            record,
+            health,
+            total_requests: 0,
+            last_used_at: None,
+            last_resolved_model: None,
+            quota: None,
+            quota_error: None,
+            quota_updated_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,8 +146,45 @@ struct AccountsState {
     rr_cursor: usize,
 }
 
+struct LogRing {
+    next_seq: u64,
+    entries: VecDeque<(u64, RequestLogEntry)>,
+}
+
+impl LogRing {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            entries: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+        }
+    }
+
+    fn push(&mut self, entry: RequestLogEntry) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.entries.len() >= MAX_LOG_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((self.next_seq, entry));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn since(&self, after_seq: u64) -> (u64, Vec<RequestLogEntry>) {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        (self.next_seq, entries)
+    }
+}
+
 pub struct AccountPool {
     config: RwLock<BridgeConfig>,
+    settings: RwLock<Arc<Settings>>,
     primary_key: RwLock<String>,
     account_dir: PathBuf,
     account_file: Mutex<()>,
@@ -134,7 +192,7 @@ pub struct AccountPool {
     session_affinity: Mutex<HashMap<String, (String, Instant)>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub threads: Arc<Mutex<ThreadStore>>,
-    logs: Mutex<VecDeque<RequestLogEntry>>,
+    logs: Mutex<LogRing>,
     request_stats: Arc<RequestStatsStore>,
     usage_stats: Arc<UsageStore>,
     last_resolved_model: RwLock<Option<String>>,
@@ -216,31 +274,36 @@ impl AccountPool {
         Ok(Arc::new(Self::new(cfg, accs, &data_dir)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_new(cfg: BridgeConfig, accs: AccountsFile, data_dir: &Path) -> Arc<Self> {
+        Arc::new(Self::new(cfg, accs, data_dir))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_same_refresh_identity(
+        current: &AccountRecord,
+        refreshed: &AccountRecord,
+    ) -> bool {
+        Self::same_refresh_identity(current, refreshed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_fresh_access(account: &AccountRecord) -> bool {
+        Self::has_fresh_access(account)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_apply_accounts_file(&self, file: AccountsFile) {
+        self.apply_accounts_file(file);
+    }
+
     fn new(cfg: BridgeConfig, accs: AccountsFile, data_dir: &Path) -> Self {
         let (changes_tx, _) = broadcast::channel(64);
-        let runtimes = accs
-            .accounts
-            .into_iter()
-            .map(|r| {
-                let health = if r.enabled {
-                    AccountHealth::Healthy
-                } else {
-                    AccountHealth::Disabled
-                };
-                AccountRuntime {
-                    record: r,
-                    health,
-                    total_requests: 0,
-                    last_used_at: None,
-                    last_resolved_model: None,
-                    quota: None,
-                    quota_error: None,
-                    quota_updated_at: None,
-                }
-            })
-            .collect();
+        let runtimes = accs.accounts.into_iter().map(AccountRuntime::new).collect();
+        let settings = Arc::new(Settings::from_options(&cfg.options));
         Self {
             config: RwLock::new(cfg),
+            settings: RwLock::new(settings),
             primary_key: RwLock::new(accs.primary_key),
             account_dir: data_dir.to_owned(),
             account_file: Mutex::new(()),
@@ -254,7 +317,7 @@ impl AccountPool {
             threads: Arc::new(Mutex::new(ThreadStore::load(
                 data_dir.join("threads-v1.json"),
             ))),
-            logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
+            logs: Mutex::new(LogRing::new()),
             request_stats: Arc::new(RequestStatsStore::load(data_dir.join("request-stats.bin"))),
             usage_stats: Arc::new(UsageStore::load(data_dir.join("usage-history-v1.json.gz"))),
             last_resolved_model: RwLock::new(None),
@@ -274,8 +337,21 @@ impl AccountPool {
         self.config.read().clone()
     }
 
+    pub(crate) fn verify_api_key(&self, given: &str) -> bool {
+        if given.is_empty() {
+            return false;
+        }
+        let cfg = self.config.read();
+        let expected = cfg.api_key.as_bytes();
+        given.len() == expected.len() && bool::from(given.as_bytes().ct_eq(expected))
+    }
+
     pub fn settings(&self) -> Settings {
-        Settings::from_options(&self.config.read().options)
+        (**self.settings.read()).clone()
+    }
+
+    pub(crate) fn settings_arc(&self) -> Arc<Settings> {
+        self.settings.read().clone()
     }
 
     pub(crate) fn enabled_account_count(&self) -> usize {
@@ -301,14 +377,21 @@ impl AccountPool {
 
     pub fn update_config(&self, cfg: BridgeConfig) -> Result<()> {
         save_config(&cfg)?;
-        *self.config.write() = cfg;
+        self.apply_config(cfg);
         self.notify();
         Ok(())
     }
 
+    fn apply_config(&self, cfg: BridgeConfig) {
+        let settings = Arc::new(Settings::from_options(&cfg.options));
+        let mut current = self.config.write();
+        *current = cfg;
+        *self.settings.write() = settings;
+    }
+
     pub fn reload_from_disk(&self) {
         if let Ok(cfg) = load_config() {
-            *self.config.write() = cfg;
+            self.apply_config(cfg);
         }
         self.reload_accounts_from_disk();
     }
@@ -316,48 +399,9 @@ impl AccountPool {
     pub(crate) fn reload_accounts_from_disk(&self) {
         let _guard = self.account_file.lock();
         let disk = load_accounts_from(&self.account_dir);
-        let accs = &mut self.accounts.write().records;
-        let old_map: HashMap<String, AccountRuntime> =
-            accs.drain(..).map(|a| (a.record.key(), a)).collect();
-        for mut rec in disk.accounts {
-            let key = rec.key();
-            if let Some(mut prev) = old_map.get(&key).cloned() {
-                Self::keep_desktop_access(&mut rec, &prev.record);
-                if rec.expires > prev.record.expires
-                    || rec.access != prev.record.access
-                    || rec.enabled != prev.record.enabled
-                {
-                    prev.health = if rec.enabled {
-                        AccountHealth::Healthy
-                    } else {
-                        AccountHealth::Disabled
-                    };
-                }
-                prev.record = rec;
-                if !prev.record.enabled {
-                    prev.health = AccountHealth::Disabled;
-                }
-                accs.push(prev);
-            } else {
-                let health = if rec.enabled {
-                    AccountHealth::Healthy
-                } else {
-                    AccountHealth::Disabled
-                };
-                accs.push(AccountRuntime {
-                    record: rec,
-                    health,
-                    total_requests: 0,
-                    last_used_at: None,
-                    last_resolved_model: None,
-                    quota: None,
-                    quota_error: None,
-                    quota_updated_at: None,
-                });
-            }
-        }
-        *self.primary_key.write() = disk.primary_key;
-        self.notify();
+        self.merge_accounts_file(disk, |prev, rec| {
+            rec.expires > prev.expires || rec.access != prev.access || rec.enabled != prev.enabled
+        });
     }
 
     pub fn add_or_update_account(&self, record: AccountRecord) -> Result<()> {
@@ -525,37 +569,31 @@ impl AccountPool {
     }
 
     fn apply_accounts_file(&self, file: AccountsFile) {
+        self.merge_accounts_file(file, |prev, rec| !Self::same_credentials(prev, rec));
+    }
+
+    fn merge_accounts_file(
+        &self,
+        file: AccountsFile,
+        reset_health: impl Fn(&AccountRecord, &AccountRecord) -> bool,
+    ) {
         let accs = &mut self.accounts.write().records;
-        let old: HashMap<String, AccountRuntime> =
+        let mut old: HashMap<String, AccountRuntime> =
             accs.drain(..).map(|a| (a.record.key(), a)).collect();
         for mut rec in file.accounts {
             let key = rec.key();
-            if let Some(mut prev) = old.get(&key).cloned() {
+            if let Some(mut prev) = old.remove(&key) {
                 Self::keep_desktop_access(&mut rec, &prev.record);
-                let token_changed = !Self::same_credentials(&prev.record, &rec);
+                let should_reset = reset_health(&prev.record, &rec);
                 prev.record = rec;
                 if !prev.record.enabled {
                     prev.health = AccountHealth::Disabled;
-                } else if token_changed {
+                } else if should_reset {
                     prev.health = AccountHealth::Healthy;
                 }
                 accs.push(prev);
             } else {
-                let health = if rec.enabled {
-                    AccountHealth::Healthy
-                } else {
-                    AccountHealth::Disabled
-                };
-                accs.push(AccountRuntime {
-                    record: rec,
-                    health,
-                    total_requests: 0,
-                    last_used_at: None,
-                    last_resolved_model: None,
-                    quota: None,
-                    quota_error: None,
-                    quota_updated_at: None,
-                });
+                accs.push(AccountRuntime::new(rec));
             }
         }
         *self.primary_key.write() = file.primary_key;
@@ -581,10 +619,7 @@ impl AccountPool {
             *self.last_resolved_model.write() = Some(entry.resolved_model.clone());
         }
         let mut logs = self.logs.lock();
-        if logs.len() >= MAX_LOG_ENTRIES {
-            logs.pop_front();
-        }
-        logs.push_back(entry);
+        logs.push(entry);
         if let Some(sample) = sample {
             self.request_stats.record(StatsUpdate::Completed(sample));
         }
@@ -611,6 +646,10 @@ impl AccountPool {
             context: None,
             message: message.into(),
         });
+    }
+
+    pub(crate) fn logs_since(&self, after_seq: u64) -> (u64, Vec<RequestLogEntry>) {
+        self.logs.lock().since(after_seq)
     }
 
     pub fn clear_logs(&self) {
@@ -739,7 +778,7 @@ impl AccountPool {
         selection: AccountSelection,
     ) -> Result<AccountRecord, AccountSelectionError> {
         let now_ms = Utc::now().timestamp_millis();
-        let max_conc = self.settings().max_concurrency;
+        let max_conc = self.settings_arc().max_concurrency;
         let primary = self.primary_key.read().clone();
         let bound = self.session_account(conversation, Instant::now());
 
@@ -915,9 +954,11 @@ impl AccountPool {
         secs: Option<u64>,
         reason: impl Into<String>,
     ) -> Option<i64> {
-        let rest_secs = secs.unwrap_or(DEFAULT_COOLDOWN_SECS).max(30);
+        let rest_secs = secs
+            .unwrap_or(DEFAULT_COOLDOWN_SECS)
+            .clamp(30, 365 * 24 * 3600);
         let now = Utc::now().timestamp_millis();
-        let until_epoch_ms = now + (rest_secs as i64) * 1000;
+        let until_epoch_ms = now.saturating_add((rest_secs as i64).saturating_mul(1000));
         let reason = reason.into();
         {
             let mut accs = self.accounts.write();
@@ -1009,6 +1050,37 @@ impl AccountPool {
         self.mark_expired_if_current(&attempted.key(), Some(attempted), reason.into());
     }
 
+    fn mark_expired_if_current(
+        &self,
+        account_key: &str,
+        attempted: Option<&AccountRecord>,
+        reason: String,
+    ) {
+        let mut accounts = self.accounts.write();
+        let Some(account) = accounts
+            .records
+            .iter_mut()
+            .find(|account| account.record.key() == account_key)
+        else {
+            return;
+        };
+        // A refresh or a new sign-in may have replaced the rejected credential.
+        if let Some(attempted) = attempted
+            && (!account.record.enabled || !Self::same_credentials(&account.record, attempted))
+        {
+            return;
+        }
+        if account.record.desktop_credential.is_empty() {
+            account.health = AccountHealth::Expired { reason };
+        } else {
+            // The next request can use a replacement token written by Quick Desktop.
+            account.record.access.clear();
+            account.record.expires = 0;
+        }
+        drop(accounts);
+        self.notify();
+    }
+
     fn same_credentials(current: &AccountRecord, attempted: &AccountRecord) -> bool {
         current.auth_type == attempted.auth_type
             && current.access == attempted.access
@@ -1029,43 +1101,12 @@ impl AccountPool {
         let email_matches = current.email.eq_ignore_ascii_case(&refreshed.email);
         let has_actors = !current.actor_arn.is_empty() && !refreshed.actor_arn.is_empty();
         let actor_matches = current.actor_arn == refreshed.actor_arn;
+        let has_account_id = !current.account_id.is_empty() && !refreshed.account_id.is_empty();
         (!has_emails || email_matches)
             && (!has_actors || actor_matches)
-            && (current.account_id == refreshed.account_id
-                || has_emails && email_matches
-                || has_actors && actor_matches)
-    }
-
-    fn mark_expired_if_current(
-        &self,
-        account_key: &str,
-        attempted: Option<&AccountRecord>,
-        reason: String,
-    ) {
-        let mut accounts = self.accounts.write();
-        let Some(account) = accounts
-            .records
-            .iter_mut()
-            .find(|account| account.record.key() == account_key)
-        else {
-            return;
-        };
-        // A refresh or a new sign-in may have replaced the rejected credential.
-        let current = &account.record;
-        if let Some(attempted) = attempted
-            && (!current.enabled || !Self::same_credentials(current, attempted))
-        {
-            return;
-        }
-        if account.record.desktop_credential.is_empty() {
-            account.health = AccountHealth::Expired { reason };
-        } else {
-            // The next request can use a replacement token written by Quick Desktop.
-            account.record.access.clear();
-            account.record.expires = 0;
-        }
-        drop(accounts);
-        self.notify();
+            && ((has_account_id && current.account_id == refreshed.account_id)
+                || (has_emails && email_matches)
+                || (has_actors && actor_matches))
     }
 
     fn refreshable_account(&self, account_key: &str) -> Result<AccountRecord, OAuthError> {
@@ -1132,9 +1173,29 @@ impl AccountPool {
         account_key: &str,
         force: bool,
     ) -> std::result::Result<AccountRecord, OAuthError> {
+        self.ensure_fresh_inner(account_key, force, None).await
+    }
+
+    /// 针对已遭上游 401 拒绝的凭据强制续期；若等待续期锁期间凭据已被并发刷新或重新登录替换，直接复用新凭据。
+    pub(crate) async fn refresh_rejected_credentials(
+        &self,
+        attempted: &AccountRecord,
+    ) -> std::result::Result<AccountRecord, OAuthError> {
+        self.ensure_fresh_inner(&attempted.key(), true, Some(attempted))
+            .await
+    }
+
+    async fn ensure_fresh_inner(
+        &self,
+        account_key: &str,
+        force: bool,
+        rejected: Option<&AccountRecord>,
+    ) -> std::result::Result<AccountRecord, OAuthError> {
         let current = self.refreshable_account(account_key)?;
 
-        if !force && Self::has_fresh_access(&current) {
+        if (!force || rejected.is_some_and(|old| !Self::same_credentials(&current, old)))
+            && Self::has_fresh_access(&current)
+        {
             return Ok(current);
         }
 
@@ -1149,7 +1210,9 @@ impl AccountPool {
         // 等待期间，其他请求可能已经刷新或确认凭证失效。
         let latest = self.refreshable_account(account_key)?;
 
-        if !force && Self::has_fresh_access(&latest) {
+        if (!force || rejected.is_some_and(|old| !Self::same_credentials(&latest, old)))
+            && Self::has_fresh_access(&latest)
+        {
             return Ok(latest);
         }
 
@@ -1180,7 +1243,7 @@ impl AccountPool {
     fn has_fresh_access(account: &AccountRecord) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         if account.desktop_credential.is_empty() {
-            account.expires == 0 || account.expires - now_ms > REFRESH_LEAD_MS
+            account.expires == 0 || account.expires.saturating_sub(now_ms) > REFRESH_LEAD_MS
         } else {
             !account.access.is_empty() && account.expires > now_ms
         }
@@ -1250,7 +1313,7 @@ impl AccountPool {
     }
 
     pub async fn refresh_all_quotas(&self) {
-        let keys: Vec<String> = self
+        let keys: Vec<_> = self
             .accounts
             .read()
             .records
@@ -1258,8 +1321,8 @@ impl AccountPool {
             .filter(|a| a.record.enabled)
             .map(|a| a.record.key())
             .collect();
-        for k in keys {
-            let _ = self.refresh_quota(&k).await;
+        for key in keys {
+            let _ = self.refresh_quota(&key).await;
         }
     }
 
@@ -1300,7 +1363,13 @@ impl AccountPool {
             config: self.config.read().clone(),
             active_requests: account_snaps.iter().map(|a| a.active_requests).sum(),
             accounts: account_snaps,
-            logs: self.logs.lock().iter().cloned().collect(),
+            logs: self
+                .logs
+                .lock()
+                .entries
+                .iter()
+                .map(|(_, entry)| entry.clone())
+                .collect(),
             total_requests: self.request_stats.total_requests(),
             last_used_account_key,
             last_resolved_model: self.last_resolved_model.read().clone(),

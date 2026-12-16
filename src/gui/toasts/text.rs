@@ -1,4 +1,4 @@
-use super::{Theme, Toast, ToastLayout};
+use super::{Toast, ToastColors, ToastLayout};
 use crate::gui::ui_font;
 use gpui::{
     App, Bounds, ClipboardItem, CursorStyle, FocusHandle, Font, FontWeight, Hsla, IntoElement,
@@ -9,18 +9,21 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
-pub(super) const LINE_HEIGHT: Pixels = px(17.0);
-const TITLE_FONT_SIZE: Pixels = px(12.5);
-const CONTENT_FONT_SIZE: Pixels = px(11.5);
-const TOGGLE_FONT_SIZE: Pixels = px(9.5);
+pub(super) const LINE_HEIGHT: Pixels = px(18.0);
+const TITLE_FONT_SIZE: Pixels = px(13.5);
+const CONTENT_FONT_SIZE: Pixels = px(12.0);
 const FADE_HEIGHT: Pixels = px(14.0);
 
-pub(super) fn toggle_label(label: &'static str, window: &Window) -> impl IntoElement {
+pub(super) fn action_label(
+    label: &'static str,
+    font_size: Pixels,
+    window: &Window,
+) -> impl IntoElement {
     let mut run = window.text_style().to_run(label.len());
     run.font = ui_font();
     let width = window
         .text_system()
-        .layout_line(label, TOGGLE_FONT_SIZE, std::slice::from_ref(&run), None)
+        .layout_line(label, font_size, std::slice::from_ref(&run), None)
         .width
         .ceil();
     canvas(
@@ -30,10 +33,9 @@ pub(super) fn toggle_label(label: &'static str, window: &Window) -> impl IntoEle
             let style = window.text_style();
             run.color = style.color;
             run.underline = style.underline;
-            let line =
-                window
-                    .text_system()
-                    .shape_line(label.into(), TOGGLE_FONT_SIZE, &[run], None);
+            let line = window
+                .text_system()
+                .shape_line(label.into(), font_size, &[run], None);
             let _ = line.paint(bounds.origin, bounds.size.height, window, cx);
         },
     )
@@ -93,7 +95,7 @@ impl ToastTextState {
         &self,
         toast: &Toast,
         layout: ToastLayout,
-        theme: Theme,
+        colors: ToastColors,
         window: &Window,
     ) -> impl IntoElement {
         let selection = if self.focus.is_focused(window) {
@@ -101,12 +103,11 @@ impl ToastTextState {
         } else {
             0..0
         };
-        let highlight = theme.accent.opacity(0.30);
         let mut paragraphs = div().w_full().flex().flex_col().flex_shrink_0();
         let mut hit_layouts = Vec::with_capacity(2);
-        for section in text_sections(toast, theme) {
+        for section in text_sections(toast, colors) {
             let text = StyledText::new(section.text.clone())
-                .with_runs(section.runs(&selection, highlight));
+                .with_runs(section.runs(&selection, colors.highlight));
             hit_layouts.push((section.offset, section.text.clone(), text.layout().clone()));
             paragraphs = paragraphs.child(
                 div()
@@ -223,7 +224,10 @@ impl ToastTextState {
             .w_full()
             .child(viewport)
             .when(layout.text_clipped, |body| {
-                body.child(edge_fades(theme, scrollable.then(|| self.scroll.clone())))
+                body.child(edge_fades(
+                    colors.layers[0],
+                    scrollable.then(|| self.scroll.clone()),
+                ))
             })
     }
 }
@@ -281,7 +285,7 @@ impl TextSection<'_> {
     }
 }
 
-fn text_sections(toast: &Toast, theme: Theme) -> impl Iterator<Item = TextSection<'_>> {
+fn text_sections(toast: &Toast, colors: ToastColors) -> impl Iterator<Item = TextSection<'_>> {
     let font = ui_font();
     let mut title_font = font.clone();
     title_font.weight = FontWeight::MEDIUM;
@@ -290,32 +294,32 @@ fn text_sections(toast: &Toast, theme: Theme) -> impl Iterator<Item = TextSectio
         offset: 0,
         font_size: TITLE_FONT_SIZE,
         font: title_font,
-        color: theme.text_primary,
+        color: colors.title,
     };
     let content = toast.content.as_ref().map(|text| TextSection {
         text,
         offset: toast.title.len() + 1,
         font_size: CONTENT_FONT_SIZE,
         font,
-        color: theme.text_muted,
+        color: colors.body,
     });
     std::iter::once(title).chain(content)
 }
 
 pub(super) fn measure_height(
     toast: &Toast,
-    theme: Theme,
+    colors: ToastColors,
     width: Pixels,
     window: &Window,
 ) -> Pixels {
-    text_sections(toast, theme).fold(px(0.0), |height, section| {
+    text_sections(toast, colors).fold(px(0.0), |height, section| {
         height
             + window
                 .text_system()
                 .shape_text(
                     section.text.clone(),
                     section.font_size,
-                    &section.runs(&(0..0), theme.accent),
+                    &section.runs(&(0..0), colors.highlight),
                     Some(width),
                     None,
                 )
@@ -328,7 +332,7 @@ pub(super) fn measure_height(
     })
 }
 
-fn edge_fades(theme: Theme, scroll: Option<ScrollHandle>) -> impl IntoElement {
+fn edge_fades(surface: Hsla, scroll: Option<ScrollHandle>) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -349,8 +353,8 @@ fn edge_fades(theme: Theme, scroll: Option<ScrollHandle>) -> impl IntoElement {
                         Bounds::new(point(bounds.left(), y), size(bounds.size.width, height)),
                         linear_gradient(
                             if top { 180.0 } else { 0.0 },
-                            linear_color_stop(theme.bg_card, 0.0),
-                            linear_color_stop(theme.bg_card.opacity(0.0), 1.0),
+                            linear_color_stop(surface, 0.0),
+                            linear_color_stop(surface.opacity(0.0), 1.0),
                         ),
                     ));
                 }

@@ -33,6 +33,17 @@ fn is_session_target(target: &str) -> bool {
         && !target.contains("_chunk_")
 }
 
+#[cfg(test)]
+pub(crate) fn test_read_session(
+    target: &str,
+    read: impl FnMut(&str) -> Result<Vec<u16>>,
+) -> Result<(String, String, i64)> {
+    let s = read_session(target, read)?;
+    let (tenant, _, _) = s.tenant()?;
+    let exp = s.expires_ms()?;
+    Ok((s.access_token, tenant, exp))
+}
+
 fn read_session(
     target: &str,
     mut read: impl FnMut(&str) -> Result<Vec<u16>>,
@@ -198,30 +209,8 @@ pub(crate) async fn import_accounts(cfg: &Settings) -> Result<Vec<AccountRecord>
             }
         };
         let base = AccountRecord {
-            auth_type: "oauth".into(),
-            access: String::new(),
-            refresh: String::new(),
-            expires: 0,
-            id_token: String::new(),
-            account_id: String::new(),
-            email: String::new(),
-            display_name: String::new(),
-            account_name: String::new(),
-            actor_arn: String::new(),
-            aws_account_id: String::new(),
-            stage: String::new(),
-            region: String::new(),
-            tenant_url: String::new(),
-            ws_host: String::new(),
-            client_id: String::new(),
-            client_secret: String::new(),
-            issuer_url: String::new(),
-            idc_region: String::new(),
-            token_endpoint: String::new(),
-            redirect_uri: String::new(),
-            device_id: String::new(),
             desktop_credential: target,
-            enabled: true,
+            ..AccountRecord::default()
         };
         match verify_session(base, session, cfg).await {
             Ok(account) => accounts.push(account),

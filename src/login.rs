@@ -2,16 +2,18 @@
 
 use crate::config::{AccountRecord, Settings};
 use crate::oauth::{LoginFlow, OAuthError};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::extract::{RawQuery, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::Listener;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot, watch};
 
 const MAX_CALLBACK_BYTES: usize = 16 * 1024;
@@ -118,10 +120,10 @@ fn parse_pasted_callback(
         .and_then(|address| address.split_once('?'))
         .ok_or_else(invalid_url)?;
     let (authority, path) = destination.split_once('/').unwrap_or((destination, ""));
-    let valid_authority = authority == format!("127.0.0.1:{port}")
-        || authority == format!("localhost:{port}")
-        || port == 80 && matches!(authority, "127.0.0.1" | "localhost");
-    if !valid_authority {
+    let host = authority
+        .strip_suffix(&format!(":{port}"))
+        .or_else(|| (port == 80).then_some(authority));
+    if !matches!(host, Some("127.0.0.1" | "localhost" | "[::1]")) {
         return Err(invalid_url());
     }
     let stage = match path {
@@ -281,31 +283,62 @@ impl BrowserSignInHandle {
     }
 }
 
-pub async fn start_browser_sign_in(cfg: &Settings) -> Result<BrowserSignInHandle> {
-    let first = cfg.callback_port;
-    let ports: Vec<u16> = if first == 0 {
-        vec![0]
-    } else {
-        vec![
-            first,
-            first.saturating_add(1),
-            first.saturating_add(2),
-            first.saturating_add(3),
-            0,
-        ]
-    };
+struct LoopbackListener {
+    ipv4: TcpListener,
+    ipv6: Option<TcpListener>,
+}
 
-    let mut listener = None;
-    for p in ports {
-        let addr = SocketAddr::from(([127, 0, 0, 1], p));
-        if let Ok(l) = TcpListener::bind(addr).await {
-            listener = Some(l);
-            break;
+impl LoopbackListener {
+    async fn bind(port: u16, use_ipv6: bool) -> io::Result<Self> {
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let ipv6 = if use_ipv6 {
+            let port = ipv4.local_addr()?.port();
+            Some(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await?)
+        } else {
+            None
+        };
+        Ok(Self { ipv4, ipv6 })
+    }
+}
+
+impl Listener for LoopbackListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+        if let Some(ipv6) = &mut self.ipv6 {
+            tokio::select! {
+                accepted = Listener::accept(&mut self.ipv4) => accepted,
+                accepted = Listener::accept(ipv6) => accepted,
+            }
+        } else {
+            Listener::accept(&mut self.ipv4).await
         }
     }
-    let Some(listener) = listener else {
-        bail!("port {first} is busy; close what uses it or set callback_port, then sign in again");
-    };
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.ipv4.local_addr()
+    }
+}
+
+async fn bind_loopback(preferred_port: u16) -> io::Result<LoopbackListener> {
+    // Discovery returns to localhost, which can resolve to either loopback address.
+    let use_ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.is_ok();
+    let preferred_ports =
+        (preferred_port..=preferred_port.saturating_add(3)).filter(|_| preferred_port != 0);
+    // An ephemeral port allocated on IPv4 can already be occupied on IPv6.
+    for port in preferred_ports.chain([0, 0]) {
+        if let Ok(listener) = LoopbackListener::bind(port, use_ipv6).await {
+            return Ok(listener);
+        }
+    }
+    LoopbackListener::bind(0, use_ipv6).await
+}
+
+pub async fn start_browser_sign_in(cfg: &Settings) -> Result<BrowserSignInHandle> {
+    let listener = bind_loopback(cfg.callback_port)
+        .await
+        .map_err(|error| anyhow!("Cannot start the local sign-in callback: {error}"))?;
     let port = listener.local_addr()?.port();
     let flow = LoginFlow::new(&cfg.stage, port, &cfg.app_version);
     let login_url = flow.login_url(cfg);
@@ -387,6 +420,8 @@ mod tests {
             "http://127.0.0.1:18081/another/../callback?nonce=a",
             "http://localhost:18081@other.example/?code=a",
             "http://2130706433:18081/?code=a",
+            "http://[::2]:18081/?code=a",
+            "http://[::1]:18080/?code=a",
             "http://localhost:18081/?code=a#fragment",
             "http://localhost:18081/?code=a&%63ode=b",
             "http://localhost:18081/?code=a&state=s&state=t",
@@ -401,6 +436,47 @@ mod tests {
             parse_pasted_callback("http://127.0.0.1:18081/?code=a&state=s", port),
             Ok((CallbackStage::Authorization, _))
         ));
+        assert!(matches!(
+            parse_pasted_callback("http://[::1]:18081/callback?nonce=a", port),
+            Ok((CallbackStage::Discovery, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn browser_discovery_callback_is_reachable_over_both_loopback_addresses() {
+        let Ok(occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return;
+        };
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for callback_port in [0, occupied_port] {
+            let cfg = Settings::from_options(
+                json!({"callback_port": callback_port}).as_object().unwrap(),
+            );
+            let handle = start_browser_sign_in(&cfg).await.unwrap();
+            assert_ne!(handle.port, occupied_port);
+            for host in ["127.0.0.1", "[::1]"] {
+                let url = format!("http://{host}:{}/callback?nonce=invalid", handle.port);
+                let response = browser
+                    .get(url)
+                    .send()
+                    .await
+                    .expect("reach the callback service");
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(
+                    response
+                        .text()
+                        .await
+                        .unwrap()
+                        .contains("Discovery nonce mismatch")
+                );
+            }
+            handle.cancel();
+        }
     }
 
     #[tokio::test]

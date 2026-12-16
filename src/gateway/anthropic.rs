@@ -253,6 +253,11 @@ fn convert_messages(list: &[Value]) -> Vec<Value> {
     out
 }
 
+#[cfg(test)]
+pub(crate) fn test_effort_from_body(body: &Value) -> Option<&str> {
+    effort_from_body(body)
+}
+
 fn effort_from_body(body: &Value) -> Option<&str> {
     let thinking = &body["thinking"];
     let thinking_type = thinking["type"].as_str();
@@ -411,14 +416,37 @@ fn parsed_object(args: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// 估算 JSON 序列化字节数（O(节点数)，字符串仅读 `.len()` 不逐字节扫描）。
+fn approx_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 8,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => {
+            2 + items.len().saturating_sub(1) + items.iter().map(approx_json_bytes).sum::<usize>()
+        }
+        Value::Object(map) => {
+            2 + map.len().saturating_sub(1)
+                + map
+                    .iter()
+                    .map(|(k, v)| k.len() + 3 + approx_json_bytes(v))
+                    .sum::<usize>()
+        }
+    }
+}
+
 pub fn count_tokens(body: &Value) -> Response {
-    let sample = json!([
-        body.get("system").cloned().unwrap_or(json!("")),
-        body.get("messages").cloned().unwrap_or(json!([])),
-        body.get("tools").cloned().unwrap_or(json!([])),
-    ]);
-    let chars = serde_json::to_string(&sample).map(|s| s.len()).unwrap_or(0);
-    let est = chars.div_ceil(4).max(1);
+    let sys = body.get("system").map_or(2, approx_json_bytes);
+    let msgs = body.get("messages").map_or(2, approx_json_bytes);
+    let tools = body.get("tools").map_or(2, approx_json_bytes);
+    let est = (4 + sys + msgs + tools).div_ceil(4).max(1);
     axum::Json(json!({ "input_tokens": est })).into_response()
 }
 

@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
+use parking_lot::Mutex;
 use rand::Rng;
 use regex::Regex;
 use reqwest::Client;
@@ -45,6 +46,11 @@ impl OAuthError {
             _ => 500,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_token_renewal_rejected(status: u16, body: &str) -> bool {
+    token_renewal_rejected(status, body)
 }
 
 fn token_renewal_rejected(status: u16, body: &str) -> bool {
@@ -289,9 +295,25 @@ fn http_client_builder(cfg: &Settings) -> reqwest::ClientBuilder {
 }
 
 pub fn build_http_client(cfg: &Settings) -> Client {
-    http_client_builder(cfg)
+    static CLIENTS: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
+    let raw = cfg.proxy.trim();
+    let key = if matches!(raw.to_ascii_lowercase().as_str(), "direct" | "none" | "off") {
+        "direct".to_owned()
+    } else {
+        raw.to_owned()
+    };
+    let map = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(client) = map.lock().get(&key) {
+        return client.clone();
+    }
+    let client = http_client_builder(cfg)
         .build()
-        .unwrap_or_else(|_| Client::new())
+        .unwrap_or_else(|_| Client::new());
+    let mut guard = map.lock();
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.entry(key).or_insert_with(|| client.clone()).clone()
 }
 
 pub(crate) fn import_http_client(cfg: &Settings) -> Result<Client, reqwest::Error> {
@@ -441,13 +463,13 @@ pub fn session_fields(
 
     let now_ms = Utc::now().timestamp_millis();
     let expires = if tokens.expires_in > 0 {
-        now_ms + tokens.expires_in * 1000
+        now_ms.saturating_add(tokens.expires_in.saturating_mul(1000))
     } else if let Some(exp) = claims
         .as_ref()
         .and_then(|m| m.get("exp"))
         .and_then(|v| v.as_i64())
     {
-        if exp > 0 { exp * 1000 } else { 0 }
+        if exp > 0 { exp.saturating_mul(1000) } else { 0 }
     } else {
         0
     };
@@ -895,30 +917,16 @@ impl LoginFlow {
 
         let token_endpoint = format!("{}/token", oidc_endpoint(&d.idc_region, cfg));
         let base = AccountRecord {
-            auth_type: "oauth".to_string(),
-            access: String::new(),
-            refresh: String::new(),
-            expires: 0,
-            id_token: String::new(),
-            account_id: String::new(),
-            email: String::new(),
-            display_name: String::new(),
-            account_name: String::new(),
-            actor_arn: String::new(),
-            aws_account_id: String::new(),
             stage: self.stage.clone(),
             region: d.idc_region.clone(),
             tenant_url: d.tenant_url,
-            ws_host: String::new(),
             client_id: self.client_id.clone(),
             client_secret: self.client_secret.clone(),
             issuer_url: d.issuer_url,
             idc_region: d.idc_region,
             token_endpoint,
             redirect_uri: self.redirect_uri.clone(),
-            device_id: String::new(),
-            desktop_credential: String::new(),
-            enabled: true,
+            ..AccountRecord::default()
         };
         session_fields(&base, &tokens, &info, cfg).map_err(|_| {
             OAuthError::Step(502, "Quick returned an incomplete account session.".into())

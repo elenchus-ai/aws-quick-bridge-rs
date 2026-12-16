@@ -169,25 +169,24 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             }
 
             let mut rx = pool.subscribe();
-            let mut printed = 0usize;
+            let (mut last_seq, _) = pool.logs_since(0);
             let pool_log = pool.clone();
             tokio::spawn(async move {
                 loop {
-                    if rx.recv().await.is_err() {
-                        break;
+                    match rx.recv().await {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    let logs = pool_log.snapshot().logs;
-                    if logs.len() > printed {
-                        for entry in &logs[printed..] {
-                            println!(
-                                "{} [{}] {}",
-                                entry.timestamp.to_rfc3339(),
-                                entry.api,
-                                entry.message
-                            );
-                        }
-                        printed = logs.len();
+                    let (next_seq, entries) = pool_log.logs_since(last_seq);
+                    for entry in entries {
+                        println!(
+                            "{} [{}] {}",
+                            entry.timestamp.to_rfc3339(),
+                            entry.api,
+                            entry.message
+                        );
                     }
+                    last_seq = next_seq;
                 }
             });
 

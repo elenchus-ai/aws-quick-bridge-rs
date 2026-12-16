@@ -669,7 +669,7 @@ async fn check_quick_markup(
         ),
         (
             "v1/responses",
-            json!({"model":"smart", "input":MARKUP_PROMPT}),
+            json!({"model":"smart", "input":MARKUP_PROMPT,"parallel_tool_calls":false}),
             "/output_text",
             "/delta",
         ),
@@ -697,6 +697,12 @@ async fn check_quick_markup(
                 .unwrap();
             let (_, turn) = turns.recv().await.unwrap();
             assert_eq!(turn["text"], MARKUP_PROMPT);
+            if route == "v1/responses" {
+                assert!(
+                    response.contains(r#""parallel_tool_calls":false"#),
+                    "stream={stream}"
+                );
+            }
             let shown = if stream {
                 response
                     .lines()

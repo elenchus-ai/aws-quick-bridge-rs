@@ -73,6 +73,8 @@ pub fn accounts_path() -> PathBuf {
     home_dir().join("accounts.json")
 }
 
+const MAX_DURATION_MS: u64 = 365 * 24 * 3600 * 1000;
+
 /// 解析时长配置（支持 `"30s"`、`"5m"`、`"1h"`、`"250ms"` 或纯数字秒数）。
 pub fn duration_ms(value: Option<&Value>, fallback_ms: u64) -> u64 {
     let Some(v) = value else {
@@ -80,7 +82,7 @@ pub fn duration_ms(value: Option<&Value>, fallback_ms: u64) -> u64 {
     };
     if let Some(n) = v.as_f64() {
         if n > 0.0 && n.is_finite() {
-            return (n * 1000.0).round() as u64;
+            return ((n * 1000.0).round() as u64).clamp(1, MAX_DURATION_MS);
         }
         return fallback_ms;
     }
@@ -103,7 +105,7 @@ pub fn duration_ms(value: Option<&Value>, fallback_ms: u64) -> u64 {
         "h" => 3_600_000.0,
         _ => 1000.0,
     };
-    (num * mult).round() as u64
+    ((num * mult).round() as u64).clamp(1, MAX_DURATION_MS)
 }
 
 fn normalized_model_id(model: &str) -> String {
@@ -410,6 +412,37 @@ fn default_true() -> bool {
     true
 }
 
+impl Default for AccountRecord {
+    fn default() -> Self {
+        Self {
+            auth_type: default_oauth_type(),
+            access: String::new(),
+            refresh: String::new(),
+            expires: 0,
+            id_token: String::new(),
+            account_id: String::new(),
+            email: String::new(),
+            display_name: String::new(),
+            account_name: String::new(),
+            actor_arn: String::new(),
+            aws_account_id: String::new(),
+            stage: String::new(),
+            region: String::new(),
+            tenant_url: String::new(),
+            ws_host: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            issuer_url: String::new(),
+            idc_region: String::new(),
+            token_endpoint: String::new(),
+            redirect_uri: String::new(),
+            device_id: String::new(),
+            desktop_credential: String::new(),
+            enabled: true,
+        }
+    }
+}
+
 impl AccountRecord {
     pub fn key(&self) -> String {
         format!("{}|{}", self.tenant_url, self.account_id)
@@ -468,12 +501,16 @@ pub(crate) fn write_secure_file(path: &Path, data: &[u8]) -> Result<()> {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
     let write_res = (|| -> Result<()> {
-        fs::write(&tmp, data)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&tmp)?;
+        std::io::Write::write_all(&mut file, data)?;
+        drop(file);
         fs::rename(&tmp, path)?;
         Ok(())
     })();
@@ -524,7 +561,6 @@ pub fn rotate_api_key() -> Result<String> {
     Ok(cfg.api_key)
 }
 
-/// 从 `accounts.json` 加载全部账号，并自动合并旧版 `account.json`（兼容 Node.js CLI）。
 pub fn load_accounts() -> AccountsFile {
     load_accounts_from(&home_dir())
 }
@@ -671,7 +707,6 @@ pub fn save_accounts(file: &AccountsFile) -> Result<()> {
     LockedAccountFiles::acquire(&home_dir())?.save(file)
 }
 
-/// 新增或更新已登录账号；重新登录同一账号时保留其固定 `device_id`。
 pub fn upsert_account(record: AccountRecord) -> Result<AccountsFile> {
     let dir = home_dir();
     let locked = LockedAccountFiles::acquire(&dir)?;

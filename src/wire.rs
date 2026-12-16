@@ -57,6 +57,14 @@ pub fn event_stream_encode(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> 
     for (name, value) in headers {
         let nb = name.as_bytes();
         let vb = value.as_bytes();
+        assert!(
+            nb.len() <= u8::MAX as usize,
+            "event-stream header name exceeds 255 bytes"
+        );
+        assert!(
+            vb.len() <= u16::MAX as usize,
+            "event-stream header value exceeds 65535 bytes"
+        );
         header_bytes.push(nb.len() as u8);
         header_bytes.extend_from_slice(nb);
         header_bytes.push(HV_STRING);
@@ -64,8 +72,9 @@ pub fn event_stream_encode(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> 
         header_bytes.extend_from_slice(vb);
     }
 
-    let headers_len = header_bytes.len() as u32;
-    let total_len = (12 + header_bytes.len() + payload.len() + 4) as u32;
+    let headers_len = u32::try_from(header_bytes.len()).expect("event-stream headers fit in u32");
+    let total_len =
+        u32::try_from(12 + header_bytes.len() + payload.len() + 4).expect("frame fits in u32");
     let mut msg = Vec::with_capacity(total_len as usize);
     msg.extend_from_slice(&total_len.to_be_bytes());
     msg.extend_from_slice(&headers_len.to_be_bytes());
@@ -156,6 +165,11 @@ pub fn event_stream_decode_all(buf: &[u8]) -> Result<(Vec<EventStreamMessage>, u
     let mut messages = Vec::new();
     let mut pos = 0usize;
     while pos + 16 <= buf.len() {
+        let prelude_crc =
+            u32::from_be_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]);
+        if crc32(&buf[pos..pos + 8]) != prelude_crc {
+            bail!("invalid event-stream prelude CRC");
+        }
         let total =
             u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
         if !(16..=16 * 1024 * 1024).contains(&total) {
@@ -164,15 +178,27 @@ pub fn event_stream_decode_all(buf: &[u8]) -> Result<(Vec<EventStreamMessage>, u
         if pos + total > buf.len() {
             break;
         }
+        let msg_crc_start = pos + total - 4;
+        let msg_crc = u32::from_be_bytes([
+            buf[msg_crc_start],
+            buf[msg_crc_start + 1],
+            buf[msg_crc_start + 2],
+            buf[msg_crc_start + 3],
+        ]);
+        if crc32(&buf[pos..msg_crc_start]) != msg_crc {
+            bail!("invalid event-stream message CRC");
+        }
         let headers_len =
             u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
         let hstart = pos + 12;
-        let hend = hstart + headers_len;
-        if hend > pos + total - 4 {
+        let Some(hend) = hstart.checked_add(headers_len) else {
+            bail!("invalid event-stream header length {headers_len}");
+        };
+        if hend > msg_crc_start {
             bail!("invalid event-stream header length {headers_len}");
         }
         let headers = decode_event_headers(&buf[hstart..hend])?;
-        let payload = buf[hend..pos + total - 4].to_vec();
+        let payload = buf[hend..msg_crc_start].to_vec();
         messages.push(EventStreamMessage { headers, payload });
         pos += total;
     }
@@ -218,7 +244,11 @@ pub fn aidp_encode(json_str: &str) -> Vec<u8> {
 pub fn aidp_decode(bytes: &[u8]) -> Result<Vec<String>> {
     let mut failure: Option<anyhow::Error> = None;
     let messages = match event_stream_decode_all(bytes) {
-        Ok((msgs, _)) => msgs,
+        Ok((msgs, consumed)) if consumed == bytes.len() => msgs,
+        Ok((msgs, _)) if !msgs.is_empty() => {
+            bail!("decode AIDP event-stream: trailing incomplete frame");
+        }
+        Ok(_) => Vec::new(),
         Err(e) => {
             failure = Some(e);
             Vec::new()
@@ -236,22 +266,30 @@ pub fn aidp_decode(bytes: &[u8]) -> Result<Vec<String>> {
         bail!("decode AIDP event-stream: {reason}");
     }
 
+    #[derive(serde::Deserialize)]
+    struct AidpOuter<'a> {
+        #[serde(borrow, default)]
+        payload: Option<std::borrow::Cow<'a, str>>,
+    }
+
     let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
         if let Some(err) = frame_error(&msg.headers) {
             return Err(err);
         }
-        let outer: Value =
+        let outer: AidpOuter<'_> =
             serde_json::from_slice(&msg.payload).map_err(|e| anyhow!("decode AIDP body: {e}"))?;
         let b64 = outer
-            .get("payload")
-            .and_then(|v| v.as_str())
+            .payload
+            .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("AIDP body has no payload"))?;
         let decoded = B64
             .decode(b64)
             .map_err(|e| anyhow!("decode AIDP payload base64: {e}"))?;
-        out.push(String::from_utf8_lossy(&decoded).into_owned());
+        let text = String::from_utf8(decoded)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        out.push(text);
     }
     Ok(out)
 }

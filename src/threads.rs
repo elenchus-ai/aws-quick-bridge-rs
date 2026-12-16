@@ -16,7 +16,18 @@ use std::sync::Arc;
 
 const MAX_THREADS: usize = 300;
 const THREAD_TTL_MS: i64 = 24 * 3600 * 1000;
+const CLOCK_SKEW_GRACE_MS: i64 = 60_000;
 const ANCHOR_MESSAGES: usize = 3;
+
+#[cfg(test)]
+pub(crate) fn test_is_fresh(now: i64, updated_at: i64) -> bool {
+    is_fresh(now, updated_at)
+}
+
+fn is_fresh(now: i64, updated_at: i64) -> bool {
+    let age = now.saturating_sub(updated_at);
+    (-CLOCK_SKEW_GRACE_MS..THREAD_TTL_MS).contains(&age)
+}
 
 pub const CONVERSATION_HEADERS: &[&str] = &[
     "x-aws-quick-conversation",
@@ -225,7 +236,8 @@ pub(crate) struct ThreadMatch {
 #[derive(Debug, Default)]
 pub struct ThreadStore {
     threads: VecDeque<ThreadEntry>,
-    path: Option<PathBuf>,
+    file: Option<Arc<Mutex<PathBuf>>>,
+    dirty: bool,
 }
 
 impl ThreadStore {
@@ -239,13 +251,14 @@ impl ThreadStore {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         let now = Utc::now().timestamp_millis();
-        threads.retain(|t| (0..THREAD_TTL_MS).contains(&(now.saturating_sub(t.updated_at))));
+        threads.retain(|t| is_fresh(now, t.updated_at));
         while threads.len() > MAX_THREADS {
             threads.pop_front();
         }
         Self {
             threads,
-            path: Some(path),
+            file: Some(Arc::new(Mutex::new(path))),
+            dirty: false,
         }
     }
 
@@ -263,7 +276,7 @@ impl ThreadStore {
                 (include_busy || !t.busy)
                     && t.scope == history.scope
                     && account.is_none_or(|account| t.account == account)
-                    && (0..THREAD_TTL_MS).contains(&now.saturating_sub(t.updated_at))
+                    && is_fresh(now, t.updated_at)
             })
             .filter_map(|(i, t)| {
                 if let Some(stopped) = &t.stopped {
@@ -371,16 +384,13 @@ impl ThreadStore {
     }
 
     async fn save_entry(store: Arc<Mutex<Self>>, entry: ThreadEntry) {
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut store = store.lock();
-            store.threads.retain(|t| {
-                t.id != entry.id && entry.updated_at.saturating_sub(t.updated_at) < THREAD_TTL_MS
-            });
-            while store.threads.len() >= MAX_THREADS {
-                store.threads.pop_front();
+        Self::update(store, |threads| {
+            threads.retain(|t| t.id != entry.id && is_fresh(entry.updated_at, t.updated_at));
+            if threads.len() == MAX_THREADS {
+                threads.pop_front();
             }
-            store.threads.push_back(entry);
-            store.persist();
+            threads.push_back(entry);
+            true
         })
         .await;
     }
@@ -392,22 +402,50 @@ impl ThreadStore {
     }
 
     pub(crate) async fn discard(store: Arc<Mutex<Self>>, id: String) {
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut store = store.lock();
-            store.threads.retain(|t| t.id != id);
-            store.persist();
+        Self::update(store, |threads| {
+            let before = threads.len();
+            threads.retain(|t| t.id != id);
+            threads.len() != before
         })
         .await;
     }
 
-    fn persist(&self) {
-        if let Some(path) = &self.path
-            && let Ok(data) = serde_json::to_vec(&self.threads)
-        {
-            // A write failure only loses restart persistence. Live matching
-            // continues from the entries held in memory.
-            let _ = write_secure_file(path, &data);
-        }
+    async fn update(
+        store: Arc<Mutex<Self>>,
+        change: impl FnOnce(&mut VecDeque<ThreadEntry>) -> bool,
+    ) {
+        let file = {
+            let mut state = store.lock();
+            let changed = change(&mut state.threads);
+            let Some(file) = state.file.clone() else {
+                return;
+            };
+            if !changed && !state.dirty {
+                return;
+            }
+            state.dirty = true;
+            file
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            // 先串行取得写入权，再取最新快照。等待中的任务可合并，磁盘 I/O 不占用会话锁。
+            let path = file.lock();
+            let data = {
+                let mut state = store.lock();
+                if !state.dirty {
+                    return;
+                }
+                let Ok(data) = serde_json::to_vec(&state.threads) else {
+                    return;
+                };
+                state.dirty = false;
+                data
+            };
+            // 写入期间的新修改也会置脏，成功时不能再清除该标记。
+            if write_secure_file(&path, &data).is_err() {
+                store.lock().dirty = true;
+            }
+        })
+        .await;
     }
 }
 
@@ -547,6 +585,82 @@ mod tests {
             restored
                 .preferred_account(&query("smart", "system", &follow_up[2..]))
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn prop_queued_writes_preserve_the_last_save_or_discard_for_each_thread() {
+        use futures_util::{FutureExt, future::join_all};
+
+        let dir = tempfile::tempdir().unwrap();
+        let messages = [json!({"role":"user","content":"sample"})];
+        let history = ThreadHistory::new("session", "smart", "system", &messages);
+        // 两个 ID 各有保存、删除两种操作，穷举连续三步。写盘前阻塞所有写入者。
+        for sequence in 0..4_usize.pow(3) {
+            let path = dir.path().join(format!("{sequence}.json"));
+            let store = Arc::new(Mutex::new(ThreadStore::load(path.clone())));
+            let file = store.lock().file.clone().unwrap();
+            let mut expected = [None; 2];
+            let mut jobs = Vec::new();
+            {
+                let _blocked = file.lock();
+                for (step, account) in ["first", "second", "last"].into_iter().enumerate() {
+                    let op = (sequence >> (2 * step)) & 3;
+                    let index = op / 2;
+                    let id = ["a", "b"][index];
+                    let mut job = if op % 2 == 0 {
+                        expected[index] = Some(account);
+                        ThreadStore::remember_stopped(
+                            store.clone(),
+                            &history,
+                            id,
+                            account,
+                            None,
+                            None,
+                        )
+                        .boxed()
+                    } else {
+                        expected[index] = None;
+                        ThreadStore::discard(store.clone(), id.into()).boxed()
+                    };
+                    if job.as_mut().now_or_never().is_none() {
+                        jobs.push(job);
+                    }
+                }
+            }
+            join_all(jobs).await;
+            let restored = ThreadStore::load(path);
+            assert_eq!(
+                restored.threads.len(),
+                expected.iter().flatten().count(),
+                "sequence={sequence}"
+            );
+            for (id, account) in ["a", "b"].into_iter().zip(expected) {
+                let actual = restored
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.account.as_str());
+                assert_eq!(actual, account, "sequence={sequence}, id={id}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_thread_write_is_retried_even_if_the_next_discard_is_a_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("blocked");
+        std::fs::write(&parent, b"not a directory").unwrap();
+        let path = parent.join("threads.json");
+        let store = Arc::new(Mutex::new(ThreadStore::load(path.clone())));
+        let history = ThreadHistory::new("session", "smart", "system", &[]);
+        ThreadStore::remember_stopped(store.clone(), &history, "a", "acct", None, None).await;
+        assert!(store.lock().dirty);
+        std::fs::rename(&parent, dir.path().join("previous")).unwrap();
+        ThreadStore::discard(store, "missing".into()).await;
+        assert_eq!(
+            ThreadStore::load(path).preferred_account(&history),
+            Some("acct")
         );
     }
 }

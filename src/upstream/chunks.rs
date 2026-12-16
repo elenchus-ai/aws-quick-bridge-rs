@@ -12,7 +12,7 @@ struct Group {
     bytes: usize,
 }
 
-pub(super) struct ChunkBuffer {
+pub(crate) struct ChunkBuffer {
     groups: HashMap<String, Group>,
     bytes: usize,
     max_groups: usize,
@@ -45,15 +45,15 @@ impl ChunkBuffer {
         }
         let (index, total) = (index as usize, total as usize);
 
-        if self
-            .groups
-            .get(id)
-            .is_some_and(|group| group.parts.len() != total)
-        {
-            self.remove(id);
-        }
-        let (metadata, replaced) = match self.groups.get(id) {
-            Some(group) => (0, group.parts[index].as_ref().map_or(0, String::len)),
+        let (resetting, metadata, replaced) = match self.groups.get(id) {
+            Some(group) if group.parts.len() == total => {
+                (false, 0, group.parts[index].as_ref().map_or(0, String::len))
+            }
+            Some(group) => (
+                true,
+                id.len() + total * size_of::<Option<String>>(),
+                group.bytes,
+            ),
             None if self.groups.len() >= self.max_groups => {
                 return Err(UpstreamError::new(
                     UpstreamErrorKind::ChunkLimit,
@@ -61,7 +61,7 @@ impl ChunkBuffer {
                     502,
                 ));
             }
-            None => (id.len() + total * size_of::<Option<String>>(), 0),
+            None => (false, id.len() + total * size_of::<Option<String>>(), 0),
         };
 
         let added = metadata.saturating_add(data.len());
@@ -73,22 +73,34 @@ impl ChunkBuffer {
                 502,
             ));
         }
+        if resetting {
+            self.remove(id);
+        }
         let group = self.groups.entry(id.to_owned()).or_insert_with(|| Group {
             parts: vec![None; total],
             received: 0,
             bytes: 0,
         });
+        let prev_slot_len = if resetting { 0 } else { replaced };
         if group.parts[index].replace(data.to_owned()).is_none() {
             group.received += 1;
         }
-        group.bytes = group.bytes - replaced + added;
+        group.bytes = group.bytes - prev_slot_len + added;
         self.bytes = bytes;
 
         if group.received < total {
             return Ok(None);
         }
         Ok(self.remove(id).and_then(|group| {
-            let joined: String = group.parts.into_iter().flatten().collect();
+            let cap: usize = group
+                .parts
+                .iter()
+                .filter_map(|p| p.as_ref().map(String::len))
+                .sum();
+            let mut joined = String::with_capacity(cap);
+            for part in group.parts.into_iter().flatten() {
+                joined.push_str(&part);
+            }
             serde_json::from_str::<Value>(&joined)
                 .ok()
                 .filter(Value::is_object)
@@ -99,6 +111,44 @@ impl ChunkBuffer {
         let group = self.groups.remove(id)?;
         self.bytes -= group.bytes;
         Some(group)
+    }
+}
+
+#[cfg(test)]
+impl ChunkBuffer {
+    pub(crate) fn new_for_test(max_groups: usize, max_bytes: usize) -> Self {
+        Self {
+            groups: HashMap::new(),
+            bytes: 0,
+            max_groups,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn expected_bytes(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|(id, g)| {
+                let parts_bytes: usize = g
+                    .parts
+                    .iter()
+                    .filter_map(|p| p.as_ref().map(String::len))
+                    .sum();
+                id.len() + g.parts.len() * size_of::<Option<String>>() + parts_bytes
+            })
+            .sum()
+    }
+
+    pub(crate) fn push_for_test(&mut self, frame: &Value) -> Result<Option<Value>, UpstreamError> {
+        self.push(frame)
     }
 }
 

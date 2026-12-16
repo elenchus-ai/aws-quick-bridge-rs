@@ -395,4 +395,58 @@ mod tests {
         store.save();
         assert_eq!(RequestStatsStore::load(path).total_requests(), 2);
     }
+
+    #[test]
+    fn prop_encode_decode_roundtrip_fuzz_and_merge_invariants() {
+        let mut seed = 0x51a0_000cu64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        for _ in 0..100 {
+            let mut stats = RequestStats::default();
+            let count = (next_u64() as usize) % 350;
+            for _ in 0..count {
+                stats.record(StatsUpdate::Started);
+                let delta_secs = ((next_u64() as i64).abs()) % (30 * 3600);
+                let ts = now - TimeDelta::seconds(delta_secs);
+                let protocol = match next_u64() % 3 {
+                    0 => RequestProtocol::Messages,
+                    1 => RequestProtocol::Responses,
+                    _ => RequestProtocol::Chat,
+                };
+                stats.record(StatsUpdate::Completed(RequestSample {
+                    timestamp: ts,
+                    protocol,
+                    succeeded: next_u64() & 1 == 1,
+                    latency_ms: next_u64() % 60_000,
+                    input_tokens: next_u64() % 100_000,
+                    output_tokens: next_u64() % 20_000,
+                }));
+            }
+            stats.trim_samples(now);
+            let encoded = stats.encode();
+            let decoded = RequestStats::decode(&encoded).unwrap();
+            assert_eq!(decoded.total_requests, stats.total_requests);
+            assert_eq!(decoded.cleared_at, stats.cleared_at);
+            assert_eq!(decoded.samples, stats.samples);
+            assert!(decoded.samples.len() <= MAX_LOG_ENTRIES);
+            assert!(
+                decoded
+                    .samples
+                    .windows(2)
+                    .all(|w| w[0].timestamp <= w[1].timestamp)
+            );
+        }
+        // 500 组随机字节模糊解码绝不 panic
+        for _ in 0..500 {
+            let len = (next_u64() as usize) % 256;
+            let bytes: Vec<u8> = (0..len).map(|_| next_u64() as u8).collect();
+            let _ = RequestStats::decode(&bytes);
+        }
+    }
 }

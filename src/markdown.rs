@@ -64,12 +64,14 @@ impl Markdown {
                 Some(next) => Some(1 + usize::from(next.is_ascii_punctuation())),
                 None => done.then_some(1),
             },
-            _ => Some(
-                text.char_indices()
-                    .skip(1)
-                    .find(|&(_, ch)| matches!(ch, '\n' | '`' | '~' | '\\' | '<' | '['))
-                    .map_or(text.len(), |(at, _)| at),
-            ),
+            _ => {
+                let first_len = text.chars().next().map_or(0, char::len_utf8);
+                let next = text.as_bytes()[first_len..]
+                    .iter()
+                    .position(|&b| matches!(b, b'\n' | b'`' | b'~' | b'\\' | b'<' | b'['))
+                    .map_or(text.len(), |offset| first_len + offset);
+                Some(next)
+            }
         }
     }
 
@@ -84,7 +86,22 @@ impl Markdown {
             return None;
         }
         match self.code {
-            Code::None if at_line_start && run >= 3 => self.code = Code::Fence(marker, run),
+            Code::None if at_line_start && run >= 3 => {
+                if marker == b'`' {
+                    let tail = &text[run..];
+                    let line = tail.split_once('\n').map(|(line, _)| line);
+                    // CommonMark §4.5：反引号围栏的 info string 不能包含反引号。
+                    if line.unwrap_or(tail).contains('`') {
+                        self.code = Code::Span(run);
+                    } else if line.is_none() && !done {
+                        return None;
+                    } else {
+                        self.code = Code::Fence(marker, run);
+                    }
+                } else {
+                    self.code = Code::Fence(marker, run);
+                }
+            }
             Code::None if marker == b'`' => self.code = Code::Span(run),
             Code::Span(width) if marker == b'`' && run == width => self.code = Code::None,
             Code::Fence(open, width) if at_line_start && marker == open && run >= width => {

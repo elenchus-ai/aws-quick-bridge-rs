@@ -63,7 +63,7 @@ pub fn unwrap_response(text: &str) -> (u16, Value) {
         .get("status")
         .or_else(|| obj.get("statusCode"))
         .and_then(|v| v.as_u64())
-        .map(|n| n as u16)
+        .and_then(|n| u16::try_from(n).ok())
         .filter(|&n| n > 0)
         .unwrap_or(200);
     let mut body = obj.get("body").cloned().unwrap_or(inner);
@@ -136,40 +136,34 @@ pub async fn invoke(
     Ok(inner_body)
 }
 
-fn parse_iso_time(val: Option<&Value>) -> Option<DateTime<Utc>> {
-    let val = val?;
-    if let Some(n) = val.as_f64()
-        && n > 0.0
-        && n.is_finite()
-    {
+fn timestamp_from_epoch_f64(n: f64) -> Option<DateTime<Utc>> {
+    (n > 0.0 && n.is_finite()).then(|| {
         let ms = if n < 1e11 {
             (n * 1000.0) as i64
         } else {
             n as i64
         };
-        return DateTime::from_timestamp_millis(ms);
+        DateTime::from_timestamp_millis(ms)
+    })?
+}
+
+fn parse_iso_time(val: Option<&Value>) -> Option<DateTime<Utc>> {
+    let val = val?;
+    if let Some(n) = val.as_f64() {
+        return timestamp_from_epoch_f64(n);
     }
-    if let Some(s) = val.as_str() {
-        let t = s.trim();
-        if t.is_empty() {
-            return None;
-        }
-        if let Ok(n) = t.parse::<f64>()
-            && n > 0.0
-            && n.is_finite()
-        {
-            let ms = if n < 1e11 {
-                (n * 1000.0) as i64
-            } else {
-                n as i64
-            };
-            return DateTime::from_timestamp_millis(ms);
-        }
-        if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
-            return Some(dt.with_timezone(&Utc));
-        }
+    let t = val.as_str()?.trim();
+    if t.is_empty() {
+        return None;
     }
-    None
+    if let Ok(n) = t.parse::<f64>()
+        && let Some(dt) = timestamp_from_epoch_f64(n)
+    {
+        return Some(dt);
+    }
+    DateTime::parse_from_rfc3339(t)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +504,7 @@ pub async fn upload_attachment(
         "{base}/integration/quick-work/attachment-dlp-status?attachmentId={}",
         urlencoding::encode(&attachment_id)
     );
+    let mut dlp_passed = false;
     for _ in 0..20 {
         if let Ok(r) = client
             .get(&dlp_url)
@@ -545,6 +540,7 @@ pub async fn upload_attachment(
                             400,
                         ));
                     }
+                    dlp_passed = true;
                     break;
                 }
                 if matches!(dstatus.as_str(), "FAILED" | "ERROR") {
@@ -556,6 +552,12 @@ pub async fn upload_attachment(
             }
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    if !dlp_passed {
+        return Err(QbsError::new(
+            "Amazon Quick attachment security scan did not complete in time",
+            504,
+        ));
     }
 
     let delivered = invoke(

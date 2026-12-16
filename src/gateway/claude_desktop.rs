@@ -64,7 +64,7 @@ pub(crate) fn save_native_configuration(
     Ok(())
 }
 
-pub(super) fn list_models(default_model: &str, confirmed_1m_modes: &HashSet<&str>) -> Vec<Value> {
+pub(crate) fn list_models(default_model: &str, confirmed_1m_modes: &HashSet<&str>) -> Vec<Value> {
     let created_at = Utc::now().to_rfc3339();
     model_routes(default_model)
         .map(|(tier, mode)| {

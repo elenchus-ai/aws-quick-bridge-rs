@@ -6,29 +6,34 @@ use crate::config::{
     AccountRecord, Settings, advanced_supported, map_model, normalize_thinking_effort,
 };
 use crate::messages::{
-    InlineImage, is_system_message, language_note, last_user_text, prompt_blocks, system_text,
-    title_for, upstream_prompt_override, upstream_prompt_with_decision_cards, user_language,
-    uuid_v4,
+    InlineImage, has_prompt_content, is_system_message, language_note, last_user_text,
+    prompt_blocks, system_text, title_for, upstream_prompt_override,
+    upstream_prompt_with_decision_cards, user_language, uuid_v4,
 };
 use crate::qbs::{self, SpentAllowance, UploadedAttachment};
 use crate::threads::{ThreadHistory, ThreadMatch, ThreadPrompt, ThreadStore, ToolAnchor, digest};
 use crate::toolbridge::{
-    BridgeStream, TOOL_DETAILS, ToolCallError, ToolCallReply, ToolDetail, build_tool_bridge_prompt,
-    client_write_aliases, parse_tool_choice, tool_definitions,
+    BridgeStream, TOOL_DETAILS, ToolCallError, ToolCallReply, ToolChoice, ToolDef, ToolDetail,
+    build_tool_bridge_prompt, client_write_aliases, parse_tool_choice, tool_definitions,
 };
 use crate::upstream::{
-    ContextUsage, TurnInput, UpstreamError, UpstreamErrorKind, UpstreamEvent, UpstreamSession,
-    UpstreamUsage, chat, frame_bytes, user_message, wait_for_cancellation,
+    ContextUsage, FrameBudgetMeter, TurnInput, UpstreamError, UpstreamErrorKind, UpstreamEvent,
+    UpstreamSession, UpstreamUsage, chat, json_escaped_len, json_str_bytes, wait_for_cancellation,
 };
 use anyhow::{Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use futures_util::{StreamExt, stream};
 use parking_lot::Mutex;
 use regex::Regex;
-use reply::{ASK_USER_QUESTION, ReplyMarkup, supports_ask_user_question};
+#[cfg(test)]
+pub(crate) use reply::ReplyMarkup;
+#[cfg(not(test))]
+use reply::ReplyMarkup;
+use reply::{ASK_USER_QUESTION, supports_ask_user_question};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -376,6 +381,10 @@ pub struct PreparedTurn {
     pub bridge: bool,
     pub bridge_allowed: HashSet<String>,
     write_tool_aliases: BTreeMap<String, String>,
+    active_write_aliases: BTreeMap<String, String>,
+    tool_defs: Vec<ToolDef>,
+    tool_choice: ToolChoice,
+    language_note: String,
     completed_writes: Vec<CompletedWrite>,
     native_questions: bool,
     pub stream: bool,
@@ -383,6 +392,7 @@ pub struct PreparedTurn {
     pub convo: Vec<Value>,
     pub system: String,
     pub tool_prompts: HashMap<ToolDetail, String>,
+    lazy_tool_prompts: [OnceLock<String>; TOOL_DETAILS.len()],
     pub input: TurnInput,
 }
 
@@ -469,37 +479,61 @@ impl PreparedTurn {
         }
     }
 
+    fn render_tools_prompt(&self, detail: ToolDetail) -> String {
+        let mut prompt = build_tool_bridge_prompt(
+            &self.tool_defs,
+            &self.tool_choice,
+            &self.active_write_aliases,
+            self.parallel,
+            detail,
+        );
+        if !prompt.is_empty() && !self.language_note.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&self.language_note);
+        }
+        prompt
+    }
+
     pub fn tools_prompt(&self, detail: ToolDetail) -> &str {
-        self.tool_prompts
-            .get(&detail)
-            .map(|s| s.as_str())
-            .unwrap_or("")
+        if let Some(prompt) = self.tool_prompts.get(&detail) {
+            return prompt.as_str();
+        }
+        let Some(slot) = TOOL_DETAILS.iter().position(|&item| item == detail) else {
+            return "";
+        };
+        self.lazy_tool_prompts[slot]
+            .get_or_init(|| self.render_tools_prompt(detail))
+            .as_str()
     }
 
     pub fn custom_prompt(&self, system: &str, detail: ToolDetail) -> String {
-        let mut parts = Vec::new();
-        if !system.is_empty() {
-            parts.push(system.to_string());
-        }
-        parts.push(if self.native_questions {
+        let guide = if self.native_questions {
             upstream_prompt_with_decision_cards()
         } else {
             upstream_prompt_override()
-        });
+        };
         // The incoming text field is a user message upstream. Put receipt provenance
         // in the bridge prompt so it is distinct from any quoted transcript.
-        if let Some(receipts) = self.write_receipt_prompt() {
-            parts.push(receipts);
-        }
-        let tp = self.tools_prompt(detail);
-        if !tp.is_empty() {
-            parts.push(tp.to_string());
-        }
-        parts.join("\n\n")
+        let receipts = self.write_receipt_prompt().unwrap_or_default();
+        [system, &guide, &receipts, self.tools_prompt(detail)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 }
 
+/// 返回完整正文和所有标准精度的工具提示，调用方可直接使用公开字段。
 pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
+    prepare_inner(body, cfg, true)
+}
+
+/// 网关在确定续接位置后才组装正文，降档时才生成精简工具提示。
+pub(crate) fn prepare_for_gateway(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
+    prepare_inner(body, cfg, false)
+}
+
+fn prepare_inner(body: &Value, cfg: &Settings, eager_public_fields: bool) -> Result<PreparedTurn> {
     let Some(obj) = body.as_object() else {
         bail!("the request body is not a JSON object");
     };
@@ -509,8 +543,8 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
     let messages = obj
         .get("messages")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let convo: Vec<Value> = messages
         .iter()
         .filter(|m| !is_system_message(m))
@@ -518,6 +552,9 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         .collect();
     if convo.is_empty() {
         bail!("messages must not be empty");
+    }
+    if !has_prompt_content(&convo) {
+        bail!("messages contain no text or tool calls");
     }
     let tools_slice = obj
         .get("tools")
@@ -554,23 +591,13 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
         .get("parallel_tool_calls")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let language = language_note(&convo);
-    let mut tool_prompts = HashMap::new();
-    for &detail in TOOL_DETAILS {
-        let base = build_tool_bridge_prompt(&defs, &choice, &write_aliases, parallel, detail);
-        let full = if !base.is_empty() && !language.is_empty() {
-            format!("{base}\n\n{language}")
-        } else {
-            base
-        };
-        tool_prompts.insert(detail, full);
-    }
+    let language = if defs.is_empty() {
+        String::new()
+    } else {
+        language_note(&convo)
+    };
 
-    let bridge = !tool_prompts
-        .get(&ToolDetail::Full)
-        .map(|s| s.is_empty())
-        .unwrap_or(true);
-    let system = system_text(&messages);
+    let system = system_text(messages);
     let model = map_model(
         obj.get("model").and_then(|v| v.as_str()).unwrap_or(""),
         &cfg.default_model,
@@ -584,16 +611,19 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
     } else {
         Vec::new()
     };
-    let prompt = prompt_blocks(&messages, None, None, &write_tool_aliases)?.join("\n\n");
 
     let mut turn = PreparedTurn {
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
         created: chrono::Utc::now().timestamp(),
         model: model.clone(),
         parallel,
-        bridge,
+        bridge: !defs.is_empty(),
         bridge_allowed,
         write_tool_aliases,
+        active_write_aliases: write_aliases,
+        tool_defs: defs,
+        tool_choice: choice,
+        language_note: language,
         completed_writes,
         native_questions: false,
         stream: obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -604,12 +634,13 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
             .unwrap_or(false),
         convo,
         system,
-        tool_prompts,
+        tool_prompts: HashMap::new(),
+        lazy_tool_prompts: Default::default(),
         input: TurnInput {
-            prompt,
+            prompt: String::new(),
             model,
             thread_id: String::new(),
-            title: title_for(&last_user_text(&messages)),
+            title: title_for(&last_user_text(messages)),
             system_prompt: String::new(),
             thinking_effort: thinking_effort(body, &cfg.thinking_effort),
             web_search,
@@ -617,86 +648,214 @@ pub fn prepare(body: &Value, cfg: &Settings) -> Result<PreparedTurn> {
             attachments: Vec::new(),
         },
     };
+    if eager_public_fields {
+        // 本轮禁用某个工具不应改变历史中的工具名和对应的调用结果。
+        turn.input.prompt =
+            prompt_blocks(messages, None, None, &turn.write_tool_aliases)?.join("\n\n");
+        turn.tool_prompts.reserve(TOOL_DETAILS.len());
+        for &detail in TOOL_DETAILS {
+            turn.tool_prompts
+                .insert(detail, turn.render_tools_prompt(detail));
+        }
+    }
     turn.input.system_prompt = turn.custom_prompt(&turn.system, ToolDetail::Full);
     Ok(turn)
 }
 
-fn middle_cut(text: &str, keep_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= keep_chars {
-        return text.to_string();
+const SHORTEN_NOTE: &str = "\n…[shortened to fit Amazon Quick's 64 KB message limit]…\n";
+
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(text.len().min(4096) + 1);
+    for (idx, _) in text.char_indices() {
+        offsets.push(idx);
     }
-    let note = "\n…[shortened to fit Amazon Quick's 64 KB message limit]…\n";
-    let note_len = note.chars().count();
-    let half = keep_chars.saturating_sub(note_len) / 2;
-    let start: String = chars[..half].iter().collect();
-    let end: String = chars[chars.len() - half..].iter().collect();
-    format!("{start}{note}{end}")
+    offsets.push(text.len());
+    offsets
 }
 
+fn middle_cut_with_offsets(text: &str, offsets: &[usize], keep_chars: usize) -> String {
+    if keep_chars == 0 {
+        return String::new();
+    }
+    let total_chars = offsets.len() - 1;
+    if total_chars <= keep_chars {
+        return text.to_string();
+    }
+    let note_len = SHORTEN_NOTE.chars().count();
+    if keep_chars <= note_len {
+        return text[..offsets[keep_chars]].to_string();
+    }
+    let half = (keep_chars - note_len) / 2;
+    let start = &text[..offsets[half]];
+    let end = &text[offsets[total_chars - half]..];
+    let mut out = String::with_capacity(start.len() + SHORTEN_NOTE.len() + end.len());
+    out.push_str(start);
+    out.push_str(SHORTEN_NOTE);
+    out.push_str(end);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_middle_cut(text: &str, keep_chars: usize) -> String {
+    middle_cut(text, keep_chars)
+}
+
+#[cfg(test)]
+pub(crate) fn test_longest_fit<F: FnMut(&str) -> bool>(text: &str, fits: F) -> String {
+    longest_fit(text, fits)
+}
+
+#[cfg(test)]
+pub(crate) fn test_longest_fit_json_bytes(text: &str, max_escaped_bytes: usize) -> String {
+    longest_fit_json_bytes(text, max_escaped_bytes)
+}
+
+fn middle_cut(text: &str, keep_chars: usize) -> String {
+    if keep_chars == 0 {
+        return String::new();
+    }
+    let offsets = char_byte_offsets(text);
+    middle_cut_with_offsets(text, &offsets, keep_chars)
+}
+
+#[cfg(test)]
 fn longest_fit<F: FnMut(&str) -> bool>(text: &str, mut fits: F) -> String {
-    let total = text.chars().count();
+    let offsets = char_byte_offsets(text);
+    let total = offsets.len() - 1;
     let mut low = 0usize;
     let mut high = total;
     while low < high {
         let mid = (low + high).div_ceil(2);
-        let cut = middle_cut(text, mid);
+        let cut = middle_cut_with_offsets(text, &offsets, mid);
         if fits(&cut) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
-    middle_cut(text, low)
+    middle_cut_with_offsets(text, &offsets, low)
+}
+
+#[inline]
+fn char_json_escaped_len(ch: char) -> usize {
+    let len = ch.len_utf8();
+    if len == 1 {
+        match ch as u8 {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        }
+    } else {
+        len
+    }
+}
+
+/// 零辅助分配双指针求 JSON 转义字节预算内的最大首尾截断（仅扫描保留的前后缀）。
+fn longest_fit_json_bytes(text: &str, max_escaped_bytes: usize) -> String {
+    if max_escaped_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    if text.len() <= max_escaped_bytes && json_escaped_len(text) <= max_escaped_bytes {
+        return text.to_string();
+    }
+    let note_chars = SHORTEN_NOTE.chars().count();
+    let note_esc = json_escaped_len(SHORTEN_NOTE);
+
+    if note_esc <= max_escaped_bytes && text.chars().nth(note_chars).is_some() {
+        let mut fwd = text.char_indices();
+        let mut rev = text.char_indices().rev();
+        let mut left_end = 0usize;
+        let mut right_start = text.len();
+        let mut used_esc = note_esc;
+
+        while let (Some((fi, fc)), Some((ri, rc))) = (fwd.next(), rev.next()) {
+            let f_end = fi + fc.len_utf8();
+            if f_end > ri {
+                break;
+            }
+            let step = char_json_escaped_len(fc) + char_json_escaped_len(rc);
+            if used_esc + step > max_escaped_bytes {
+                break;
+            }
+            used_esc += step;
+            left_end = f_end;
+            right_start = ri;
+        }
+
+        let mut out =
+            String::with_capacity(left_end + SHORTEN_NOTE.len() + (text.len() - right_start));
+        out.push_str(&text[..left_end]);
+        out.push_str(SHORTEN_NOTE);
+        out.push_str(&text[right_start..]);
+        return out;
+    }
+
+    let mut end = 0usize;
+    let mut used = 0usize;
+    for (idx, ch) in text.char_indices().take(note_chars) {
+        let c_len = char_json_escaped_len(ch);
+        if used + c_len > max_escaped_bytes {
+            break;
+        }
+        used += c_len;
+        end = idx + ch.len_utf8();
+    }
+    text[..end].to_string()
 }
 
 fn fit_system_prompt(
     turn: &PreparedTurn,
     input: &mut TurnInput,
     limit: usize,
-    measure: &impl Fn(&TurnInput) -> usize,
+    meter: &FrameBudgetMeter,
 ) -> ToolDetail {
-    if limit == 0 || input.system_prompt.is_empty() || measure(input) <= limit {
+    if limit == 0
+        || input.system_prompt.is_empty()
+        || meter.measure(&input.prompt, &input.system_prompt) <= limit
+    {
         return ToolDetail::Full;
     }
 
-    input.system_prompt.clear();
-    let prompt = std::mem::take(&mut input.prompt);
-    let fixed_bytes = measure(input);
+    let fixed_bytes = meter.measure("", "");
     // 先扣除附件引用和固定字段，再给长对话留一半可用空间。
     let split = fixed_bytes + limit.saturating_sub(fixed_bytes) / 2;
-    input.prompt = prompt;
-    let prompt_frame = measure(input);
-    let (deferred_prompt, room, bare) = if prompt_frame <= split {
-        (None, limit, prompt_frame)
+    let prompt_frame = meter.measure(&input.prompt, "");
+    let (active_prompt, room, bare) = if prompt_frame <= split {
+        (input.prompt.as_str(), limit, prompt_frame)
     } else {
-        (Some(std::mem::take(&mut input.prompt)), split, fixed_bytes)
+        ("", split, fixed_bytes)
     };
 
     let mut chosen_detail = *TOOL_DETAILS.last().unwrap();
     for &detail in TOOL_DETAILS {
-        input.system_prompt = turn.custom_prompt(&turn.system, detail);
-        if measure(input) <= room {
-            chosen_detail = detail;
-            break;
+        let with_sys = turn.custom_prompt(&turn.system, detail);
+        if meter.measure(active_prompt, &with_sys) <= room {
+            input.system_prompt = with_sys;
+            return detail;
         }
-        input.system_prompt = turn.custom_prompt("", detail);
-        if measure(input).saturating_sub(bare) <= room.saturating_sub(bare) / 2 {
+        let without_sys = turn.custom_prompt("", detail);
+        if meter
+            .measure(active_prompt, &without_sys)
+            .saturating_sub(bare)
+            <= room.saturating_sub(bare) / 2
+        {
             chosen_detail = detail;
             break;
         }
     }
 
-    input.system_prompt = turn.custom_prompt(&turn.system, chosen_detail);
-    if measure(input) > room {
-        let cut = longest_fit(&turn.system, |cut| {
-            input.system_prompt = turn.custom_prompt(cut, chosen_detail);
-            measure(input) <= room
-        });
+    let with_sys = turn.custom_prompt(&turn.system, chosen_detail);
+    if meter.measure(active_prompt, &with_sys) <= room {
+        input.system_prompt = with_sys;
+    } else {
+        // 用 1 字节占位符求精确固定开销，零分配 O(log N) 定位最长系统提示词。
+        let overhead = meter.measure(active_prompt, &turn.custom_prompt("x", chosen_detail)) - 1;
+        let cut = if room >= overhead {
+            longest_fit_json_bytes(&turn.system, room - overhead)
+        } else {
+            String::new()
+        };
         input.system_prompt = turn.custom_prompt(&cut, chosen_detail);
-    }
-    if let Some(prompt) = deferred_prompt {
-        input.prompt = prompt;
     }
     chosen_detail
 }
@@ -759,10 +918,11 @@ async fn compose(
     if let Some(previous) = previous_attempt {
         let first_image = usize::from(previous.context_attachment.is_some());
         input.attachments = previous.input.attachments[first_image..].to_vec();
-    } else {
+    } else if !images.is_empty() {
+        let mut decoded_images = Vec::with_capacity(images.len());
         for img in images {
-            let bytes = match B64.decode(img.base64.trim()) {
-                Ok(bytes) => bytes,
+            match B64.decode(img.base64.trim()) {
+                Ok(bytes) => decoded_images.push((img, bytes)),
                 Err(_) if img.from_tool => {
                     return Err(UpstreamError::new(
                         UpstreamErrorKind::Attachment,
@@ -771,10 +931,17 @@ async fn compose(
                     ));
                 }
                 Err(_) => continue,
-            };
-            match qbs::upload_attachment(auth, cfg, &img.name, &img.mime_type, &bytes, thread_id)
-                .await
-            {
+            }
+        }
+        let mut uploads = stream::iter(decoded_images.into_iter().map(|(img, bytes)| async move {
+            let res =
+                qbs::upload_attachment(auth, cfg, &img.name, &img.mime_type, &bytes, thread_id)
+                    .await;
+            (img, res)
+        }))
+        .buffered(4);
+        while let Some((img, res)) = uploads.next().await {
+            match res {
                 Ok(att) => input.attachments.push(att),
                 Err(error) if img.from_tool => {
                     return Err(UpstreamError::new(
@@ -792,8 +959,10 @@ async fn compose(
     }
 
     let limit = cfg.max_frame_bytes;
-    let measure = |inp: &TurnInput| frame_bytes(&user_message(session, cfg, inp));
-    let fits_fn = |inp: &TurnInput| limit == 0 || measure(inp) <= limit;
+    let mut meter = FrameBudgetMeter::new(session, cfg, &input);
+    let fits_with = |m: &FrameBudgetMeter, inp: &TurnInput| {
+        limit == 0 || m.measure(&inp.prompt, &inp.system_prompt) <= limit
+    };
 
     let custom = digest(&turn.input.system_prompt);
     let previous = thread
@@ -803,18 +972,18 @@ async fn compose(
     let has_tools = !turn.tools_prompt(ToolDetail::Full).is_empty();
     let reanchor =
         has_tools && anchor.is_none_or(|anchor| anchor.reused_turns >= TOOL_REANCHOR_TURNS - 1);
-    let can_upgrade = anchor.is_some_and(|anchor| !anchor.full) && fits_fn(&input);
+    let can_upgrade = anchor.is_some_and(|anchor| !anchor.full) && fits_with(&meter, &input);
     let send_prompt = previous.is_none() || reanchor || can_upgrade;
     if !send_prompt {
         input.system_prompt.clear();
     }
 
-    let mut tool_detail = fit_system_prompt(turn, &mut input, limit, &measure);
+    let mut tool_detail = fit_system_prompt(turn, &mut input, limit, &meter);
 
     let previous_attachment =
         previous_attempt.and_then(|previous| previous.context_attachment.as_ref());
     let mut context_attachment = None;
-    if cfg.attachments && (previous_attachment.is_some() || !fits_fn(&input)) {
+    if cfg.attachments && (previous_attachment.is_some() || !fits_with(&meter, &input)) {
         let last = if blocks.len() > 1
             && blocks
                 .last()
@@ -860,6 +1029,8 @@ async fn compose(
             let name = att.name.clone();
             context_attachment = Some(att.clone());
             input.attachments.insert(0, att);
+            // 新增附件改变了固定信封字节，仅需重测一次基础开销。
+            meter = FrameBudgetMeter::new(session, cfg, &input);
             let head = if !last.is_empty() {
                 "The conversation up to the last message"
             } else {
@@ -883,40 +1054,53 @@ async fn compose(
             blocks = vec![input.prompt.clone()];
             if send_prompt {
                 input.system_prompt.clone_from(&turn.input.system_prompt);
-                tool_detail = fit_system_prompt(turn, &mut input, limit, &measure);
+                tool_detail = fit_system_prompt(turn, &mut input, limit, &meter);
             }
         }
     }
 
-    if !fits_fn(&input) {
-        for i in 0..blocks.len().saturating_sub(1) {
-            input.prompt = blocks.join("\n\n");
-            if fits_fn(&input) {
+    if !fits_with(&meter, &input) {
+        let sys_json = if input.system_prompt.trim().is_empty() {
+            4
+        } else {
+            json_str_bytes(&input.system_prompt)
+        };
+        let prompt_budget_esc = limit.saturating_sub(meter.measure_parts(2, sys_json));
+        let mut block_queue: VecDeque<String> = blocks.into();
+        let mut block_esc: VecDeque<usize> =
+            block_queue.iter().map(|b| json_escaped_len(b)).collect();
+        // 每个 "\n\n" 块分隔符经 JSON 转义后占 4 字节（\\n\\n）。
+        let mut total_esc: usize =
+            block_esc.iter().sum::<usize>() + block_queue.len().saturating_sub(1) * 4;
+
+        for i in 0..block_queue.len().saturating_sub(1) {
+            if total_esc <= prompt_budget_esc {
                 break;
             }
-            blocks[i] = middle_cut(&blocks[i], 1500);
+            let shortened = middle_cut(&block_queue[i], 1500);
+            let new_esc = json_escaped_len(&shortened);
+            total_esc = total_esc - block_esc[i] + new_esc;
+            block_esc[i] = new_esc;
+            block_queue[i] = shortened;
         }
-        while blocks.len() > 1 {
-            input.prompt = blocks.join("\n\n");
-            if fits_fn(&input) {
-                break;
-            }
-            blocks.remove(0);
+        while block_queue.len() > 1 && total_esc > prompt_budget_esc {
+            block_queue.pop_front();
+            let dropped = block_esc.pop_front().unwrap_or(0);
+            total_esc = total_esc.saturating_sub(dropped + 4);
         }
-        input.prompt = blocks.join("\n\n");
-        if !fits_fn(&input) && !blocks.is_empty() {
-            let cut = longest_fit(&blocks[0], |c| {
-                input.prompt = c.to_string();
-                fits_fn(&input)
-            });
-            input.prompt = cut;
+        input.prompt = block_queue.make_contiguous().join("\n\n");
+        if total_esc > prompt_budget_esc && !block_queue.is_empty() {
+            input.prompt = longest_fit_json_bytes(&block_queue[0], prompt_budget_esc);
         }
     }
 
-    if !fits_fn(&input) {
+    if !fits_with(&meter, &input) {
         return Err(UpstreamError::new(
             UpstreamErrorKind::TooLarge,
-            format!("{} bytes after shortening, over {limit}", measure(&input)),
+            format!(
+                "{} bytes after shortening, over {limit}",
+                meter.measure(&input.prompt, &input.system_prompt)
+            ),
             400,
         ));
     }
@@ -1003,6 +1187,32 @@ pub enum ChatOutput {
     Stream(StartedStream),
 }
 
+struct ThreadBusyGuard {
+    threads: Arc<Mutex<ThreadStore>>,
+    id: Option<String>,
+}
+
+impl ThreadBusyGuard {
+    fn new(threads: Arc<Mutex<ThreadStore>>, thread: Option<&ThreadMatch>) -> Self {
+        Self {
+            threads,
+            id: thread.map(|t| t.id.clone()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for ThreadBusyGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.threads.lock().release(&id);
+        }
+    }
+}
+
 /// 使用选定账号执行单轮对话，支持线程复用、帧超限缩容和失效线程重建。
 pub(crate) async fn run_turn_for_account(
     turn: Arc<PreparedTurn>,
@@ -1022,6 +1232,7 @@ pub(crate) async fn run_turn_for_account(
         .and_then(|history| threads.lock().match_thread(&account, history));
 
     let attempt_run = async |thread: Option<ThreadMatch>| -> Result<ChatOutput, UpstreamError> {
+        let mut busy_guard = ThreadBusyGuard::new(threads.clone(), thread.as_ref());
         let thread_id = thread
             .as_ref()
             .map(|t| t.id.clone())
@@ -1035,12 +1246,7 @@ pub(crate) async fn run_turn_for_account(
         };
         let mut composed = match composed {
             Ok(c) => c,
-            Err(e) => {
-                if let Some(t) = &thread {
-                    threads.lock().release(&t.id);
-                }
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
 
         if !turn.stream {
@@ -1102,6 +1308,7 @@ pub(crate) async fn run_turn_for_account(
                 Ok(r) => r,
                 Err(e) => {
                     finish_failure(&e).await;
+                    busy_guard.disarm();
                     return Err(e);
                 }
             };
@@ -1132,6 +1339,7 @@ pub(crate) async fn run_turn_for_account(
                     Err(reason) => {
                         let err = invalid_tool_call(reason, res.usage);
                         finish_failure(&err).await;
+                        busy_guard.disarm();
                         return Err(err);
                     }
                 }
@@ -1154,6 +1362,7 @@ pub(crate) async fn run_turn_for_account(
                 )
                 .with_reported_usage(res.usage);
                 finish_failure(&e).await;
+                busy_guard.disarm();
                 return Err(e);
             }
             if let Some(history) = &history {
@@ -1168,6 +1377,7 @@ pub(crate) async fn run_turn_for_account(
                 )
                 .await;
             }
+            busy_guard.disarm();
             return Ok(ChatOutput::Completed(CompletedTurn {
                 id: turn.id.clone(),
                 created: turn.created,
@@ -1199,6 +1409,7 @@ pub(crate) async fn run_turn_for_account(
         let auth_owned = auth.clone();
 
         tokio::spawn(async move {
+            let mut busy_guard = busy_guard;
             let mut first_tx = Some(first_tx);
             // Hold prose that may announce a repeated write until the tool calls are known.
             let defer_text = turn_owned
@@ -1370,6 +1581,7 @@ pub(crate) async fn run_turn_for_account(
                         )
                         .await;
                     }
+                    busy_guard.disarm();
                     for call in calls {
                         let _ = out_tx.send(TurnEvent::Tool(call));
                     }
@@ -1385,6 +1597,7 @@ pub(crate) async fn run_turn_for_account(
                         &composed,
                     )
                     .await;
+                    busy_guard.disarm();
                     if let Some(tx) = first_tx.take() {
                         let _ = tx.send(Err(e));
                     } else {

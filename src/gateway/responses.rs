@@ -2,14 +2,12 @@
 
 use crate::chat::{ChatFailure, ChatOutput, NormalizedUsage, TurnEvent};
 use crate::toolbridge::ToolCallReply;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
 fn make_id(prefix: &str) -> String {
@@ -149,6 +147,24 @@ fn output_text(value: Option<&Value>) -> String {
     }
 }
 
+fn call_id_of(obj: &serde_json::Map<String, Value>) -> &str {
+    obj.get("call_id")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn function_tool_json(name: &str, source: &Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": source.get("description").cloned().unwrap_or(json!("")),
+            "parameters": source.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        }
+    })
+}
+
 fn convert_messages(input: Option<&Value>) -> Vec<Value> {
     let Some(input) = input else {
         return Vec::new();
@@ -222,11 +238,7 @@ fn convert_messages(input: Option<&Value>) -> Vec<Value> {
                 }
             }
             "function_call" => {
-                let cid = obj
-                    .get("call_id")
-                    .or_else(|| obj.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let cid = call_id_of(obj);
                 let ns = obj.get("namespace").and_then(|v| v.as_str());
                 let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = match obj.get("arguments") {
@@ -237,11 +249,7 @@ fn convert_messages(input: Option<&Value>) -> Vec<Value> {
                 push_call(&mut out, cid, flat_name(ns, name), args);
             }
             "custom_tool_call" => {
-                let cid = obj
-                    .get("call_id")
-                    .or_else(|| obj.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let cid = call_id_of(obj);
                 let name = obj
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -254,11 +262,7 @@ fn convert_messages(input: Option<&Value>) -> Vec<Value> {
                 push_call(&mut out, cid, name, args);
             }
             "local_shell_call" => {
-                let cid = obj
-                    .get("call_id")
-                    .or_else(|| obj.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let cid = call_id_of(obj);
                 let args = serde_json::to_string(obj.get("action").unwrap_or(&json!({})))
                     .unwrap_or_else(|_| "{}".into());
                 push_call(&mut out, cid, "local_shell".to_string(), args);
@@ -295,14 +299,7 @@ pub fn to_chat(body: &Value, headers: &HeaderMap) -> ResponsesRequest {
             match typ {
                 "function" => {
                     if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
-                        chat_tools.push(json!({
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "description": t.get("description").cloned().unwrap_or(json!("")),
-                                "parameters": t.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-                            }
-                        }));
+                        chat_tools.push(function_tool_json(name, t));
                     }
                 }
                 "namespace" => {
@@ -316,14 +313,7 @@ pub fn to_chat(body: &Value, headers: &HeaderMap) -> ResponsesRequest {
                             if let Some(iname) = inner.get("name").and_then(|v| v.as_str()) {
                                 let flat = flat_name(Some(ns), iname);
                                 spaces.insert(flat.clone(), (ns.to_string(), iname.to_string()));
-                                chat_tools.push(json!({
-                                        "type": "function",
-                                        "function": {
-                                            "name": flat,
-                                            "description": inner.get("description").cloned().unwrap_or(json!("")),
-                                            "parameters": inner.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-                                        }
-                                    }));
+                                chat_tools.push(function_tool_json(&flat, inner));
                             }
                         }
                     }
@@ -552,7 +542,7 @@ pub fn from_chat_output(
         "model": req.model,
         "error": Value::Null,
         "incomplete_details": Value::Null,
-        "parallel_tool_calls": req.chat.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true),
+        "parallel_tool_calls": req.chat.get("parallel_tool_calls").and_then(Value::as_bool).unwrap_or(true),
         "tool_choice": "auto",
         "store": false,
     });
@@ -776,14 +766,7 @@ pub fn from_chat_output(
                 on_done(outcome);
             });
 
-            let stream = UnboundedReceiverStream::new(rx).boxed();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .header("x-accel-buffering", "no")
-                .body(axum::body::Body::from_stream(stream))
-                .unwrap()
+            super::sse_response(rx)
         }
     }
 }

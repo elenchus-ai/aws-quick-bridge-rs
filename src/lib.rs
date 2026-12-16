@@ -17,3 +17,6 @@ pub mod threads;
 pub mod toolbridge;
 pub mod upstream;
 pub mod wire;
+
+#[cfg(test)]
+mod property_tests;

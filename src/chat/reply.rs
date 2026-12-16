@@ -20,7 +20,7 @@ const MAX_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
-pub(super) struct ReplyMarkup {
+pub(crate) struct ReplyMarkup {
     pending: String,
     markdown: Markdown,
     closing_search: usize,
@@ -29,14 +29,14 @@ pub(super) struct ReplyMarkup {
 }
 
 impl ReplyMarkup {
-    pub(super) fn new(native_questions: bool) -> Self {
+    pub(crate) fn new(native_questions: bool) -> Self {
         Self {
             native_questions,
             ..Self::default()
         }
     }
 
-    pub(super) fn render(text: String, native_questions: bool) -> (String, Option<ToolCallReply>) {
+    pub(crate) fn render(text: String, native_questions: bool) -> (String, Option<ToolCallReply>) {
         if !text.contains(['<', '[']) {
             return (text, None);
         }
@@ -47,12 +47,12 @@ impl ReplyMarkup {
         .finish(true)
     }
 
-    pub(super) fn push(&mut self, delta: &str) -> String {
+    pub(crate) fn push(&mut self, delta: &str) -> String {
         self.pending.push_str(delta);
         self.drain(false)
     }
 
-    pub(super) fn finish(mut self, allow_question: bool) -> (String, Option<ToolCallReply>) {
+    pub(crate) fn finish(mut self, allow_question: bool) -> (String, Option<ToolCallReply>) {
         let mut text = self.drain(true);
         // Preserve the text list when Quick already requested another client tool.
         let question = if allow_question {
@@ -182,7 +182,10 @@ fn block(
         if let Some(offset) = text[*closing_search..limit].find(close) {
             let end = *closing_search + offset;
             *closing_search = 0;
-            return Some((end + close.len(), render_block(open, &text[..end])));
+            return match render_block(open, &text[..end]) {
+                Some(rendered) => Some((end + close.len(), Some(rendered))),
+                None => Some((1, None)),
+            };
         }
         if !done && text.len() < MAX_BLOCK_BYTES {
             let next = text.floor_char_boundary(limit.saturating_sub(close.len() - 1));

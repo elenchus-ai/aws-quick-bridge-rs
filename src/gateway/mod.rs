@@ -7,7 +7,7 @@ pub(crate) mod claude_desktop;
 pub mod responses;
 
 use crate::chat::{
-    ChatFailure, ChatOutput, NormalizedUsage, TurnEvent, prepare, run_turn_for_account,
+    ChatFailure, ChatOutput, NormalizedUsage, TurnEvent, prepare_for_gateway, run_turn_for_account,
 };
 use crate::config::{
     AccountRecord, account_models, advanced_supported, model_display_name, quick_model,
@@ -32,7 +32,6 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -41,12 +40,6 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ACCOUNT_ATTEMPTS: usize = 32;
 const SIGN_IN_MSG: &str =
     "Amazon Quick is not signed in; sign in via GUI or run: aws-quick-bridge-rs login";
-
-fn same_key(given: &str, expected: &str) -> bool {
-    !given.is_empty()
-        && given.len() == expected.len()
-        && bool::from(given.as_bytes().ct_eq(expected.as_bytes()))
-}
 
 fn extract_key(headers: &HeaderMap) -> String {
     if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
@@ -70,6 +63,11 @@ fn extract_key(headers: &HeaderMap) -> String {
     String::new()
 }
 
+#[cfg(test)]
+pub(crate) fn test_normalize_route(path: &str) -> String {
+    normalize_route(path)
+}
+
 fn normalize_route(path: &str) -> String {
     let mut p = path.trim_end_matches('/').to_string();
     while let Some(rest) = p.strip_prefix("/v1") {
@@ -82,21 +80,26 @@ fn normalize_route(path: &str) -> String {
     if p.is_empty() { "/".to_string() } else { p }
 }
 
-fn openai_error(status: u16, message: &str, code: &str, retry_after: Option<u64>) -> Response {
+fn openai_error(status: u16, message: &str, code: &str) -> Response {
     let st = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut resp = (
+    (
         st,
         axum::Json(json!({
             "error": { "message": message, "type": code, "code": code }
         })),
     )
-        .into_response();
-    if let Some(secs) = retry_after
-        && let Ok(hv) = header::HeaderValue::from_str(&secs.to_string())
-    {
-        resp.headers_mut().insert(header::RETRY_AFTER, hv);
-    }
-    resp
+        .into_response()
+}
+
+pub(crate) fn sse_response(rx: mpsc::UnboundedReceiver<Result<Bytes, std::io::Error>>) -> Response {
+    let stream = UnboundedReceiverStream::new(rx).boxed();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +124,7 @@ impl ApiKind {
         let mut resp = match self {
             ApiKind::Messages | ApiKind::Tokens => anthropic::error_response(status, message),
             ApiKind::Responses => responses::error_response(status, message, code),
-            ApiKind::Chat => openai_error(status, message, code, retry_after),
+            ApiKind::Chat => openai_error(status, message, code),
         };
         if let Some(secs) = retry_after
             && let Ok(hv) = header::HeaderValue::from_str(&secs.to_string())
@@ -186,13 +189,16 @@ fn openai_from_chat(
                     );
                     let _ = tx.send(Ok(Bytes::from(s)));
                 };
-                send_json(&json!({
-                    "id": started.id,
-                    "object": "chat.completion.chunk",
-                    "created": started.created,
-                    "model": started.model,
-                    "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": Value::Null }]
-                }));
+                let send_chunk = |delta: Value, finish_reason: Value| {
+                    send_json(&json!({
+                        "id": started.id,
+                        "object": "chat.completion.chunk",
+                        "created": started.created,
+                        "model": started.model,
+                        "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+                    }));
+                };
+                send_chunk(json!({ "role": "assistant" }), Value::Null);
 
                 let mut tool_idx = 0usize;
                 let outcome = loop {
@@ -201,44 +207,25 @@ fn openai_from_chat(
                     };
                     match ev {
                         TurnEvent::Reasoning(r) => {
-                            send_json(&json!({
-                                "id": started.id,
-                                "object": "chat.completion.chunk",
-                                "created": started.created,
-                                "model": started.model,
-                                "choices": [{ "index": 0, "delta": { "reasoning_content": r }, "finish_reason": Value::Null }]
-                            }));
+                            send_chunk(json!({ "reasoning_content": r }), Value::Null);
                         }
                         TurnEvent::Text(t) => {
-                            send_json(&json!({
-                                "id": started.id,
-                                "object": "chat.completion.chunk",
-                                "created": started.created,
-                                "model": started.model,
-                                "choices": [{ "index": 0, "delta": { "content": t }, "finish_reason": Value::Null }]
-                            }));
+                            send_chunk(json!({ "content": t }), Value::Null);
                         }
                         TurnEvent::Tool(c) => {
                             let idx = tool_idx;
                             tool_idx += 1;
-                            send_json(&json!({
-                                "id": started.id,
-                                "object": "chat.completion.chunk",
-                                "created": started.created,
-                                "model": started.model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [{
-                                            "index": idx,
-                                            "id": c.id,
-                                            "type": "function",
-                                            "function": { "name": c.name, "arguments": c.arguments }
-                                        }]
-                                    },
-                                    "finish_reason": Value::Null
-                                }]
-                            }));
+                            send_chunk(
+                                json!({
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "id": c.id,
+                                        "type": "function",
+                                        "function": { "name": c.name, "arguments": c.arguments }
+                                    }]
+                                }),
+                                Value::Null,
+                            );
                         }
                         TurnEvent::Error(failure) => {
                             send_json(&json!({
@@ -248,13 +235,7 @@ fn openai_from_chat(
                         }
                         TurnEvent::Done(u) => {
                             let finish = if tool_idx > 0 { "tool_calls" } else { "stop" };
-                            send_json(&json!({
-                                "id": started.id,
-                                "object": "chat.completion.chunk",
-                                "created": started.created,
-                                "model": started.model,
-                                "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }]
-                            }));
+                            send_chunk(json!({}), json!(finish));
                             if started.include_usage {
                                 send_json(&json!({
                                     "id": started.id,
@@ -273,14 +254,7 @@ fn openai_from_chat(
                 on_done(outcome);
             });
 
-            let stream = UnboundedReceiverStream::new(rx).boxed();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .header("x-accel-buffering", "no")
-                .body(axum::body::Body::from_stream(stream))
-                .unwrap()
+            sse_response(rx)
         }
     }
 }
@@ -364,6 +338,34 @@ fn failure_level(status: u16) -> LogLevel {
         429 => LogLevel::Warn,
         499 => LogLevel::Info,
         _ => LogLevel::Error,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gateway_log_entry(
+    level: LogLevel,
+    api: String,
+    requested_model: String,
+    account: String,
+    status: u16,
+    latency_ms: u64,
+    usage: NormalizedUsage,
+    message: String,
+) -> RequestLogEntry {
+    RequestLogEntry {
+        timestamp: Utc::now(),
+        level,
+        api,
+        requested_model,
+        resolved_model: usage.resolved_model_id,
+        account,
+        status,
+        latency_ms,
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+        cached_tokens: usage.cached_tokens,
+        context: usage.context,
+        message,
     }
 }
 
@@ -470,15 +472,19 @@ async fn execute_request(
     }
     let (mut chat_body, mut conversation, anthropic_req, responses_req) = match api {
         ApiKind::Messages => {
-            let req = anthropic::to_chat(&body);
-            let c = req.chat.clone();
-            let conv = req.conversation.clone();
+            let mut req = anthropic::to_chat(&body);
+            let c = std::mem::take(&mut req.chat);
+            let conv = std::mem::take(&mut req.conversation);
             (c, conv, Some(req), None)
         }
         ApiKind::Responses => {
-            let req = responses::to_chat(&body, &headers);
-            let c = req.chat.clone();
-            let conv = req.conversation.clone();
+            let mut req = responses::to_chat(&body, &headers);
+            let c = req.chat.take();
+            // 输出只需回显并行选项，无需保留整份历史或改变公开请求结构。
+            if let Some(parallel) = c.get("parallel_tool_calls") {
+                req.chat["parallel_tool_calls"] = parallel.clone();
+            }
+            let conv = std::mem::take(&mut req.conversation);
             (c, conv, None, Some(req))
         }
         _ => (body, String::new(), None, None),
@@ -496,7 +502,7 @@ async fn execute_request(
         .unwrap_or_else(|| quick_model(raw_model, &cfg.default_model));
     chat_body["model"] = json!(mapped_model);
 
-    let turn = match prepare(&chat_body, &cfg) {
+    let turn = match prepare_for_gateway(&chat_body, &cfg) {
         Ok(mut turn) => {
             // Desktop 的后续回合也可能收到没有可调用工具的标记。
             turn.bridge |= desktop;
@@ -632,14 +638,26 @@ async fn execute_request(
                 continue;
             }
             // 已失效的访问令牌在同一个账号上最多强制续期一次。
-            if failure.status == 401
-                && failure.sign_in_expired
-                && !refreshed
-                && let Ok(renewed) = pool.ensure_fresh(&acc_key, true).await
-            {
-                auth = renewed;
-                refreshed = true;
-                continue;
+            if failure.status == 401 && failure.sign_in_expired && !refreshed {
+                match pool.refresh_rejected_credentials(&auth).await {
+                    Ok(renewed) => {
+                        auth = renewed;
+                        refreshed = true;
+                        continue;
+                    }
+                    Err(error) if !error.is_expired() && auth.desktop_credential.is_empty() => {
+                        // OIDC 续期遇瞬时异常时，不得因上游 401 将账号永久标记为过期。
+                        break Err(ChatFailure {
+                            status: 502,
+                            code: "upstream_error".into(),
+                            message: error.to_string(),
+                            sign_in_expired: false,
+                            retry_after_secs: None,
+                            reported_usage: failure.reported_usage.clone(),
+                        });
+                    }
+                    Err(_) => {}
+                }
             }
             break result;
         };
@@ -686,26 +704,20 @@ async fn execute_request(
                             )
                         }
                     };
-                    let resolved = usage.resolved_model_id;
-                    active_request.finish(&resolved);
+                    active_request.finish(&usage.resolved_model_id);
                     pool_done.push_gateway_log(
                         &acc_key,
                         &routed_mode,
-                        RequestLogEntry {
-                            timestamp: Utc::now(),
+                        gateway_log_entry(
                             level,
-                            api: api_label,
-                            requested_model: req_model_done,
-                            resolved_model: resolved,
-                            account: acc_label_done,
+                            api_label,
+                            req_model_done,
+                            acc_label_done,
                             status,
-                            latency_ms: latency,
-                            input_tokens: usage.prompt_tokens,
-                            output_tokens: usage.completion_tokens,
-                            cached_tokens: usage.cached_tokens,
-                            context: usage.context,
+                            latency,
+                            usage,
                             message,
-                        },
+                        ),
                     );
                 };
 
@@ -733,21 +745,16 @@ async fn execute_request(
                 pool.push_gateway_log(
                     &acc_key,
                     mode,
-                    RequestLogEntry {
-                        timestamp: Utc::now(),
-                        level: failure_level(f.status),
-                        api: api.label().to_string(),
-                        requested_model: mapped_model.clone(),
-                        resolved_model: usage.resolved_model_id,
-                        account: acc_label,
-                        status: f.status,
-                        latency_ms: latency,
-                        input_tokens: usage.prompt_tokens,
-                        output_tokens: usage.completion_tokens,
-                        cached_tokens: usage.cached_tokens,
-                        context: usage.context,
-                        message: format!("HTTP {}: {}", f.status, f.message),
-                    },
+                    gateway_log_entry(
+                        failure_level(f.status),
+                        api.label().to_string(),
+                        mapped_model.clone(),
+                        acc_label,
+                        f.status,
+                        latency,
+                        usage,
+                        format!("HTTP {}: {}", f.status, f.message),
+                    ),
                 );
 
                 // A submitted timeout is settled before replying. Let the client
@@ -814,8 +821,7 @@ async fn dispatch(
         .into_response();
     }
 
-    let api_key = pool.config().api_key;
-    if !same_key(&extract_key(&headers), &api_key) {
+    if !pool.verify_api_key(&extract_key(&headers)) {
         return api_hint.error(
             401,
             "the API key is wrong; check the GUI or run `aws-quick-bridge-rs status`",

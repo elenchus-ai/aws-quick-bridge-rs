@@ -231,6 +231,21 @@ impl ImportPreview {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_parse_credential(
+    value: Value,
+) -> std::result::Result<(AccountRecord, bool), &'static str> {
+    parse_credential(value)
+}
+
+#[cfg(test)]
+pub(crate) fn test_bind_endpoints(
+    record: &mut AccountRecord,
+    cfg: &Settings,
+) -> std::result::Result<(), &'static str> {
+    bind_endpoints(record, cfg)
+}
+
 fn parse_credential(value: Value) -> std::result::Result<(AccountRecord, bool), &'static str> {
     let Value::Object(mut fields) = value else {
         return Err("账号条目必须是 JSON 对象");

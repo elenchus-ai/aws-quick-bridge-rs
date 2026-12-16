@@ -1,6 +1,6 @@
 //! 网关路由、多协议适配、多账号池故障切换与 CC Switch 导入链接集成测试。
 
-use aws_quick_bridge_rs::config::{AccountRecord, BridgeConfig, save_accounts, save_config};
+use aws_quick_bridge_rs::config::{self, AccountRecord, BridgeConfig, save_accounts, save_config};
 use aws_quick_bridge_rs::gateway::ccswitch::{CLAUDE_DESKTOP_APP, endpoint_for, import_link};
 use aws_quick_bridge_rs::gateway::start_server;
 use aws_quick_bridge_rs::pool::{AccountHealth, AccountPool};
@@ -9,16 +9,12 @@ use std::collections::{HashMap, HashSet};
 
 fn make_account(id: &str) -> AccountRecord {
     AccountRecord {
-        auth_type: "oauth".into(),
         access: format!("tok-{id}"),
         refresh: format!("ref-{id}"),
         expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-        id_token: String::new(),
         account_id: id.into(),
         email: id.into(),
         display_name: id.into(),
-        account_name: String::new(),
-        actor_arn: String::new(),
         aws_account_id: "123456789012".into(),
         stage: "prod".into(),
         region: "us-east-1".into(),
@@ -26,13 +22,9 @@ fn make_account(id: &str) -> AccountRecord {
         ws_host: "example.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev".into(),
         client_id: "cid".into(),
         client_secret: "csec".into(),
-        issuer_url: String::new(),
         idc_region: "us-east-1".into(),
-        token_endpoint: String::new(),
-        redirect_uri: String::new(),
         device_id: "11111111-1111-4111-8111-111111111111".into(),
-        desktop_credential: String::new(),
-        enabled: true,
+        ..AccountRecord::default()
     }
 }
 
@@ -252,8 +244,35 @@ async fn test_gateway_http_routes_and_pool_failover() {
 
     let port = srv.addr.port();
     srv.stop_and_wait().await;
-    let restarted = start_server(pool, "127.0.0.1", port).await.unwrap();
+    let restarted = start_server(pool.clone(), "127.0.0.1", port).await.unwrap();
     restarted.stop_and_wait().await;
+
+    // 旧版公开接口重复导入时必须保留固定设备 ID，重载也要同步派生设置。
+    assert_eq!(config::accounts_path(), dir.path().join("accounts.json"));
+    assert_eq!(
+        config::legacy_account_path(),
+        dir.path().join("account.json")
+    );
+    for id in ["new-device", "", "设备"] {
+        let mut replacement = acc1.clone();
+        replacement.device_id = id.into();
+        config::upsert_account(replacement).unwrap();
+        let file = config::load_accounts();
+        assert_eq!(file.accounts.len(), 2);
+        assert_eq!(file.accounts[0].device_id, acc1.device_id);
+    }
+    save_config(&cfg).unwrap();
+    pool.reload_from_disk();
+    assert_eq!(pool.settings().default_model, "smart");
+    pool.mark_expired(&acc2.key(), "expired");
+    assert!(matches!(
+        pool.snapshot().accounts[1].health,
+        AccountHealth::Expired { .. }
+    ));
+    save_accounts(&config::AccountsFile::default()).unwrap();
+    pool.reload_from_disk();
+    assert!(pool.snapshot().accounts.is_empty());
+    pool.refresh_all_quotas().await;
 }
 
 #[test]

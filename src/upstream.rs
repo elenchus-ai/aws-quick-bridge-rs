@@ -12,6 +12,9 @@ use crate::wire::{aidp_decode, encode_frame};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
+#[cfg(test)]
+pub(crate) use chunks::ChunkBuffer;
+#[cfg(not(test))]
 use chunks::ChunkBuffer;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
@@ -19,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -334,8 +337,80 @@ pub fn user_message(session: &UpstreamSession, cfg: &Settings, input: &TurnInput
     })
 }
 
+pub(crate) struct ByteCounter(pub(crate) usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn json_escaped_len(s: &str) -> usize {
+    let mut extra = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => extra += 1,
+            0x00..=0x1f => extra += 5,
+            _ => {}
+        }
+    }
+    s.len() + extra
+}
+
+pub(crate) fn json_str_bytes(s: &str) -> usize {
+    2 + json_escaped_len(s)
+}
+
+pub(crate) fn json_value_bytes(value: &Value) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 pub fn frame_bytes(value: &Value) -> usize {
-    serde_json::to_string(value).map(|s| s.len()).unwrap_or(0)
+    json_value_bytes(value)
+}
+
+/// 一次性测出固定信封字节，后续每次测量 `prompt` / `system_prompt` 仅做零分配增量字节统计。
+pub(crate) struct FrameBudgetMeter {
+    base_bytes: usize,
+}
+
+impl FrameBudgetMeter {
+    pub(crate) fn new(session: &UpstreamSession, cfg: &Settings, template: &TurnInput) -> Self {
+        let mut empty = template.clone();
+        empty.prompt.clear();
+        empty.system_prompt.clear();
+        // 空 prompt 序列化为 `""`（2 字节），空 system_prompt 序列化为 `null`（4 字节）。
+        let empty_bytes = frame_bytes(&user_message(session, cfg, &empty));
+        Self {
+            base_bytes: empty_bytes - 2 - 4,
+        }
+    }
+
+    pub(crate) fn measure(&self, prompt: &str, system_prompt: &str) -> usize {
+        self.measure_parts(
+            json_str_bytes(prompt),
+            if system_prompt.trim().is_empty() {
+                4
+            } else {
+                json_str_bytes(system_prompt)
+            },
+        )
+    }
+
+    pub(crate) fn measure_parts(
+        &self,
+        prompt_json_bytes: usize,
+        system_json_bytes: usize,
+    ) -> usize {
+        self.base_bytes + prompt_json_bytes + system_json_bytes
+    }
 }
 
 pub struct DialInfo {
@@ -418,6 +493,15 @@ fn is_loopback(host: &str) -> bool {
 }
 
 pub fn proxy_for(ws_url: &str, cfg: &Settings) -> String {
+    proxy_for_with(ws_url, cfg, |name| std::env::var(name).ok())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn proxy_for_with(
+    ws_url: &str,
+    cfg: &Settings,
+    read_raw_env: impl Fn(&str) -> Option<String>,
+) -> String {
     let own = cfg.proxy.trim();
     if matches!(own.to_ascii_lowercase().as_str(), "direct" | "none" | "off") {
         return String::new();
@@ -444,7 +528,7 @@ pub fn proxy_for(ws_url: &str, cfg: &Settings) -> String {
             k.to_string(),
             k.to_ascii_lowercase(),
         ] {
-            if let Ok(v) = std::env::var(&name) {
+            if let Some(v) = read_raw_env(&name) {
                 let t = v.trim();
                 if !t.is_empty() {
                     return t.to_string();
@@ -455,16 +539,15 @@ pub fn proxy_for(ws_url: &str, cfg: &Settings) -> String {
     };
     let no_proxy = read_env("NO_PROXY");
     for item in no_proxy.split(',') {
-        let pat = item
-            .trim()
-            .to_ascii_lowercase()
-            .trim_start_matches('*')
-            .trim_start_matches('.')
-            .to_string();
+        let raw = item.trim().to_ascii_lowercase();
+        if raw == "*" {
+            return String::new();
+        }
+        let pat = raw.trim_start_matches('*').trim_start_matches('.');
         if pat.is_empty() {
             continue;
         }
-        if pat == "*" || host == pat || host.ends_with(&format!(".{pat}")) {
+        if host == pat || host.ends_with(&format!(".{pat}")) {
             return String::new();
         }
     }
@@ -539,36 +622,47 @@ async fn connect_tcp_maybe_proxy(ws_url: &str, proxy: &str) -> Result<TcpStream,
         )
     })?;
 
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await.map_err(|e| {
-        UpstreamError::new(
-            UpstreamErrorKind::Handshake,
-            format!("proxy CONNECT read failed: {e}"),
-            0,
-        )
-    })?;
-    if !status_line.contains(" 200") {
+    const MAX_CONNECT_HEADERS: usize = 16 * 1024;
+    let mut header_buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.map_err(|e| {
+            UpstreamError::new(
+                UpstreamErrorKind::Handshake,
+                format!("proxy CONNECT read failed: {e}"),
+                0,
+            )
+        })?;
+        if n == 0 {
+            return Err(UpstreamError::new(
+                UpstreamErrorKind::Handshake,
+                "proxy CONNECT closed before completing response headers",
+                0,
+            ));
+        }
+        header_buf.push(byte[0]);
+        if header_buf.ends_with(b"\r\n\r\n") || header_buf.ends_with(b"\n\n") {
+            break;
+        }
+        if header_buf.len() >= MAX_CONNECT_HEADERS {
+            return Err(UpstreamError::new(
+                UpstreamErrorKind::Handshake,
+                "proxy CONNECT response headers exceeded limit",
+                0,
+            ));
+        }
+    }
+    let header_text = String::from_utf8_lossy(&header_buf);
+    let status_line = header_text.lines().next().unwrap_or("");
+    let status_code = status_line.split_whitespace().nth(1);
+    if status_code != Some("200") {
         return Err(UpstreamError::new(
             UpstreamErrorKind::Handshake,
             format!("proxy CONNECT refused: {}", status_line.trim()),
             0,
         ));
     }
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await.map_err(|e| {
-            UpstreamError::new(
-                UpstreamErrorKind::Handshake,
-                format!("proxy CONNECT header read failed: {e}"),
-                0,
-            )
-        })?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    Ok(reader.into_inner())
+    Ok(stream)
 }
 
 fn delta_text(payload: Option<&Value>) -> String {
@@ -752,6 +846,37 @@ fn is_quota_error(envelope: &Value) -> bool {
         ]
         .iter()
         .any(|key| value[key].as_str() == Some("usage_limit"))
+    })
+}
+
+fn tool_id_of(o: &serde_json::Map<String, Value>) -> &str {
+    o.get("tool_id")
+        .or_else(|| o.get("tool_call_id"))
+        .or_else(|| o.get("toolCallId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+}
+
+fn upsert_tool(
+    tools: &mut Vec<QuickToolCall>,
+    tool_index: &mut HashMap<String, usize>,
+    tid: &str,
+) -> usize {
+    let id = if tid.is_empty() {
+        call_id()
+    } else {
+        tid.to_string()
+    };
+    *tool_index.entry(id.clone()).or_insert_with(|| {
+        tools.push(QuickToolCall {
+            id,
+            name: String::new(),
+            arguments: String::new(),
+            result: String::new(),
+            status: String::new(),
+        });
+        tools.len() - 1
     })
 }
 
@@ -1033,30 +1158,10 @@ pub async fn chat(
                 }
                 "tool_start" => {
                     if let Some(o) = p {
-                        let tid = o
-                            .get("tool_id")
-                            .or_else(|| o.get("tool_call_id"))
-                            .or_else(|| o.get("toolCallId"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
+                        let tid = tool_id_of(o);
                         let known = !tid.is_empty() && tool_index.contains_key(tid);
                         tool_advanced = !tid.is_empty() && !known;
-                        let id = if tid.is_empty() {
-                            call_id()
-                        } else {
-                            tid.to_string()
-                        };
-                        let idx = *tool_index.entry(id.clone()).or_insert_with(|| {
-                            tools.push(QuickToolCall {
-                                id: id.clone(),
-                                name: String::new(),
-                                arguments: String::new(),
-                                result: String::new(),
-                                status: String::new(),
-                            });
-                            tools.len() - 1
-                        });
+                        let idx = upsert_tool(&mut tools, &mut tool_index, tid);
                         if let Some(n) = o.get("tool_name").and_then(|v| v.as_str())
                             && !n.trim().is_empty()
                         {
@@ -1082,28 +1187,8 @@ pub async fn chat(
                 }
                 "tool_arguments" | "tool_arguments_edited" | "tool_call" | "tool_call_update" => {
                     if let Some(o) = p {
-                        let tid = o
-                            .get("tool_id")
-                            .or_else(|| o.get("tool_call_id"))
-                            .or_else(|| o.get("toolCallId"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        let id = if tid.is_empty() {
-                            call_id()
-                        } else {
-                            tid.to_string()
-                        };
-                        let idx = *tool_index.entry(id.clone()).or_insert_with(|| {
-                            tools.push(QuickToolCall {
-                                id: id.clone(),
-                                name: String::new(),
-                                arguments: String::new(),
-                                result: String::new(),
-                                status: String::new(),
-                            });
-                            tools.len() - 1
-                        });
+                        let tid = tool_id_of(o);
+                        let idx = upsert_tool(&mut tools, &mut tool_index, tid);
                         if let Some(n) = o
                             .get("tool_name")
                             .or_else(|| o.get("title"))
@@ -1135,18 +1220,13 @@ pub async fn chat(
                 }
                 "tool_progress" => {
                     if let Some(o) = p {
-                        let tid = o
-                            .get("tool_id")
-                            .or_else(|| o.get("tool_call_id"))
-                            .or_else(|| o.get("toolCallId"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let tid = tool_id_of(o);
                         let delta = o
                             .get("input_delta")
                             .or_else(|| o.get("progress").and_then(|pr| pr.get("input_delta")))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        if !tid.trim().is_empty() && !delta.is_empty() {
+                        if !tid.is_empty() && !delta.is_empty() {
                             tool_advanced = true;
                             partial_args
                                 .entry(tid.to_string())
@@ -1157,28 +1237,8 @@ pub async fn chat(
                 }
                 "tool_result" | "tool_error" | "tool_complete" => {
                     if let Some(o) = p {
-                        let tid = o
-                            .get("tool_id")
-                            .or_else(|| o.get("tool_call_id"))
-                            .or_else(|| o.get("toolCallId"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        let id = if tid.is_empty() {
-                            call_id()
-                        } else {
-                            tid.to_string()
-                        };
-                        let idx = *tool_index.entry(id.clone()).or_insert_with(|| {
-                            tools.push(QuickToolCall {
-                                id: id.clone(),
-                                name: String::new(),
-                                arguments: String::new(),
-                                result: String::new(),
-                                status: String::new(),
-                            });
-                            tools.len() - 1
-                        });
+                        let tid = tool_id_of(o);
+                        let idx = upsert_tool(&mut tools, &mut tool_index, tid);
                         if let Some(n) = o.get("tool_name").and_then(|v| v.as_str())
                             && !n.trim().is_empty()
                         {

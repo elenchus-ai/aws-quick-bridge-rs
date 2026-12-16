@@ -51,6 +51,7 @@ pub(super) fn account_avatar_backdrop_svg() -> String {
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
     pub(super) keyboard_focus: bool,
+    pub(super) darkness: f32,
     pub(super) bg_window: Hsla,
     pub(super) bg_card: Hsla,
     pub(super) bg_well: Hsla,
@@ -113,22 +114,10 @@ impl Theme {
             )
         };
         let background = blend(light.bg_card, dark.bg_card);
-        let text = |a, b, surface: Hsla| {
-            let color = blend(a, b);
-            let background_luminance = Self::luminance(surface);
-            let color_luminance = Self::luminance(color);
-            let contrast = (background_luminance.max(color_luminance) + 0.05)
-                / (background_luminance.min(color_luminance) + 0.05);
-            if contrast >= 4.5 {
-                color
-            } else if background_luminance >= 0.179 {
-                rgb(0x000000).into()
-            } else {
-                rgb(0xffffff).into()
-            }
-        };
+        let text = |a, b, surface| Self::readable_text(blend(a, b), surface);
         Self {
             keyboard_focus: false,
+            darkness,
             bg_window: blend(light.bg_window, dark.bg_window),
             bg_card: blend(light.bg_card, dark.bg_card),
             bg_well: blend(light.bg_well, dark.bg_well),
@@ -187,6 +176,20 @@ impl Theme {
         }
     }
 
+    pub(super) fn readable_text(color: Hsla, surface: Hsla) -> Hsla {
+        let background_luminance = Self::luminance(surface);
+        let color_luminance = Self::luminance(color);
+        let contrast = (background_luminance.max(color_luminance) + 0.05)
+            / (background_luminance.min(color_luminance) + 0.05);
+        if contrast >= 4.5 {
+            color
+        } else if background_luminance >= 0.179 {
+            rgb(0x000000).into()
+        } else {
+            rgb(0xffffff).into()
+        }
+    }
+
     fn luminance(color: Hsla) -> f32 {
         let color = gpui::Rgba::from(color);
         let linear = |channel: f32| {
@@ -202,6 +205,7 @@ impl Theme {
     pub(super) fn light() -> Self {
         Self {
             keyboard_focus: false,
+            darkness: 0.0,
             bg_window: rgb(0xf5f5f5).into(),
             bg_card: rgb(0xffffff).into(),
             bg_well: rgb(0xf9f9f9).into(),
@@ -250,6 +254,7 @@ impl Theme {
     pub(super) fn dark() -> Self {
         Self {
             keyboard_focus: false,
+            darkness: 1.0,
             bg_window: rgb(0x171717).into(),
             bg_card: rgb(0x202020).into(),
             bg_well: rgb(0x252525).into(),

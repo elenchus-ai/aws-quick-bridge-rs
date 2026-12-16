@@ -76,7 +76,7 @@ impl Decision {
         while !body.is_empty() {
             let option = Tag::read(body, "option")?;
             let (label, rest) = option.body.split_once("</option>")?;
-            let label = single_line(label);
+            let label = single_line(&decode_xml_entities(label));
             if option.empty || label.is_empty() {
                 return None;
             }
@@ -146,8 +146,8 @@ impl Decision {
         self.options
             .iter()
             .map(|choice| {
-                let label = decode_xml_entities(&choice.label);
-                if label.eq_ignore_ascii_case("other") || !labels.insert(label.clone()) {
+                let label = &choice.label;
+                if label.eq_ignore_ascii_case("other") || !labels.insert(label.as_str()) {
                     return None;
                 }
                 Some(json!({ "label": label, "description": choice.description }))

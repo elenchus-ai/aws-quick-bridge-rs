@@ -171,6 +171,61 @@ fn role_label(role: &str) -> String {
     }
 }
 
+fn has_non_empty_content(content: Option<&Value>) -> bool {
+    let Some(content) = content else {
+        return false;
+    };
+    match content {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(parts) => parts.iter().any(|part| {
+            if let Some(s) = part.as_str() {
+                return !s.trim().is_empty();
+            }
+            let Some(obj) = part.as_object() else {
+                return true;
+            };
+            match obj.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "text" | "input_text" | "output_text" => obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| !t.trim().is_empty()),
+                "image_url" | "input_audio" | "file" => true,
+                _ => match obj.get("text").and_then(|v| v.as_str()) {
+                    Some(t) => !t.trim().is_empty(),
+                    None => true,
+                },
+            }
+        }),
+        _ => true,
+    }
+}
+
+pub(crate) fn has_prompt_content(messages: &[Value]) -> bool {
+    for m in messages {
+        let role = role_of(m);
+        if is_system_role(&role) {
+            continue;
+        }
+        if matches!(role.as_str(), "tool" | "function") {
+            return true;
+        }
+        if role == "assistant"
+            && (m
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| !tcs.is_empty())
+                || m.get("function_call").is_some_and(Value::is_object))
+        {
+            return true;
+        }
+        if has_non_empty_content(m.get("content")) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn prompt_blocks(
     messages: &[Value],
     all: Option<&[Value]>,
@@ -417,8 +472,35 @@ pub fn system_text(messages: &[Value]) -> String {
 
 fn strip_xml_blocks(input: &str) -> String {
     // 剔除成对的 `<tag>...</tag>` 区块（如 `<system-reminder>...</system-reminder>`），避免干扰用户语言检测。
-    let mut out = String::with_capacity(input.len());
+    // 快速路径：无任何闭合标签前缀时不可能存在成对区块，直接 O(N) 返回。
+    if !input.contains("</") {
+        return input.to_owned();
+    }
     let bytes = input.as_bytes();
+    // 线性预索引所有 `</tag>` 起始位置，将最坏复杂度从 O(N²) 降至 O(N log K)。
+    let mut closings: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut scan = 0usize;
+    while let Some(rel) = input[scan..].find("</") {
+        let pos = scan + rel;
+        let mut j = pos + 2;
+        if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                let tag = &input[pos + 2..j];
+                closings.entry(tag).or_default().push(pos);
+            }
+        }
+        scan = pos + 2;
+    }
+    if closings.is_empty() {
+        return input.to_owned();
+    }
+
+    let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -431,10 +513,12 @@ fn strip_xml_blocks(input: &str) -> String {
                 }
                 if j < bytes.len() && bytes[j] == b'>' {
                     let tag = &input[i + 1..j];
-                    let close = format!("</{tag}>");
-                    if let Some(rel) = input[j + 1..].find(&close) {
-                        i = j + 1 + rel + close.len();
-                        continue;
+                    if let Some(positions) = closings.get(tag) {
+                        let idx = positions.partition_point(|&pos| pos <= j);
+                        if let Some(&close_pos) = positions.get(idx) {
+                            i = close_pos + 3 + tag.len();
+                            continue;
+                        }
                     }
                 }
             }
@@ -517,15 +601,30 @@ pub fn last_user_text(messages: &[Value]) -> String {
 }
 
 pub fn title_for(prompt: &str) -> String {
-    let clean: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() {
-        return "New Conversation".to_string();
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for word in prompt.split_whitespace() {
+        if !out.is_empty() {
+            if chars == 60 {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars == 60 {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
     }
-    let chars: Vec<char> = clean.chars().collect();
-    if chars.len() > 60 {
-        format!("{}…", chars[..60].iter().collect::<String>())
+    if out.is_empty() {
+        "New Conversation".to_string()
     } else {
-        clean
+        out
     }
 }
 

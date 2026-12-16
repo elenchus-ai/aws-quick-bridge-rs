@@ -2,15 +2,15 @@ use super::RequestLogEntry;
 use super::request_stats::{RequestProtocol, RequestSample};
 use crate::config::{CLAUDE_ROLE_MODES, write_secure_file};
 use crate::upstream::ContextUsage;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Days, Local, NaiveDate, Timelike, Utc};
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, ErrorKind};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,7 @@ use std::time::Duration;
 
 pub(crate) const USAGE_RETENTION_DAYS: u64 = 30;
 const MILLION_TOKENS: u64 = 1_000_000;
+const MAX_USAGE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UsageTotals {
@@ -249,7 +250,7 @@ pub(super) struct UsageStore {
 
 impl UsageStore {
     pub(super) fn load(path: PathBuf) -> Self {
-        let mut visible = read_cache(&path).unwrap_or_else(|error| {
+        let mut visible = read_cache(&path, MAX_USAGE_CACHE_BYTES).unwrap_or_else(|error| {
             eprintln!("读取用量历史失败：{error:#}");
             UsageHistory::default()
         });
@@ -338,7 +339,7 @@ impl UsageStore {
             return;
         }
         let today = Local::now().date_naive();
-        let saved = self.write_changes(&changes, today);
+        let saved = self.write_changes(&changes, today, MAX_USAGE_CACHE_BYTES);
         let mut state = self.state.lock();
         match saved {
             Ok(mut from_disk) => {
@@ -355,7 +356,12 @@ impl UsageStore {
         }
     }
 
-    fn write_changes(&self, changes: &UsageHistory, today: NaiveDate) -> Result<UsageHistory> {
+    fn write_changes(
+        &self,
+        changes: &UsageHistory,
+        today: NaiveDate,
+        max_bytes: u64,
+    ) -> Result<UsageHistory> {
         fs::create_dir_all(self.path.parent().context("无法定位用量历史目录")?)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -365,26 +371,40 @@ impl UsageStore {
             .open(self.path.with_extension("lock"))?;
         lock.lock()?;
 
-        // 只合并本次新增的用量，GUI 与命令行可共用同一份本地历史。
-        let mut from_disk = read_cache(&self.path)?;
+        // GUI 与 CLI 只在持有文件锁时合并增量。读写共用同一上限，失败由 save 退回待写队列。
+        let mut from_disk = read_cache(&self.path, max_bytes)?;
         from_disk.merge(changes);
         from_disk.compact(today);
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        serde_json::to_writer(&mut encoder, &from_disk)?;
-        write_secure_file(&self.path, &encoder.finish()?)?;
+        let raw = serde_json::to_vec(&from_disk)?;
+        check_size(raw.len() as u64, max_bytes)?;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw)?;
+        let gzip = encoder.finish()?;
+        check_size(gzip.len() as u64, max_bytes)?;
+        write_secure_file(&self.path, &gzip)?;
         Ok(from_disk)
     }
 }
 
-fn read_cache(path: &Path) -> Result<UsageHistory> {
+fn check_size(bytes: u64, limit: u64) -> Result<()> {
+    ensure!(bytes <= limit, "用量历史缓存超过 {limit} 字节上限");
+    Ok(())
+}
+
+fn read_cache(path: &Path, max_bytes: u64) -> Result<UsageHistory> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(UsageHistory::default()),
         Err(error) => return Err(error.into()),
     };
-    Ok(serde_json::from_reader(BufReader::new(GzDecoder::new(
-        file,
-    )))?)
+    check_size(file.metadata()?.len(), max_bytes)?;
+    // 读完所有 gzip 成员及校验尾，额外一字节区分恰好到达上限和被截断。
+    let mut raw = Vec::new();
+    MultiGzDecoder::new(file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    check_size(raw.len() as u64, max_bytes)?;
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 #[cfg(test)]
@@ -569,5 +589,149 @@ mod tests {
             reloaded.snapshot().confirmed_1m_modes(&accounts),
             HashSet::from(["smart"])
         );
+    }
+
+    #[test]
+    fn prop_compaction_is_idempotent_and_conserves_totals() {
+        let mut seed = 0x51a0_000du64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let oldest = today - Days::new(USAGE_RETENTION_DAYS - 1);
+        for _ in 0..80 {
+            let mut history = UsageHistory::default();
+            let mut expected_in_window = UsageTotals::default();
+            let n = 1 + ((next_u64() as usize) % 60);
+            for _ in 0..n {
+                let age_days = next_u64() % 40;
+                let date = today - Days::new(age_days);
+                let bucket = UsageBucket {
+                    date,
+                    hour: Some((next_u64() % 24) as u32),
+                    account: format!("acc-{}", next_u64() % 3),
+                    model: format!("m-{}", next_u64() % 3),
+                    protocol: match next_u64() % 3 {
+                        0 => RequestProtocol::Messages,
+                        1 => RequestProtocol::Responses,
+                        _ => RequestProtocol::Chat,
+                    },
+                };
+                let totals = UsageTotals {
+                    calls: 1 + next_u64() % 5,
+                    input: next_u64() % 5_000,
+                    output: next_u64() % 1_000,
+                    cache_read: next_u64() % 2_000,
+                };
+                let label = AccountLabel {
+                    name: bucket.account.clone(),
+                    seen_at: Utc::now(),
+                };
+                if date >= oldest {
+                    expected_in_window.add(totals);
+                }
+                history.record(bucket, &label, totals, None);
+            }
+            history.compact(today);
+            let snapshot_after_first = history.buckets.clone();
+            let mut got = UsageTotals::default();
+            for (b, t) in &history.buckets {
+                assert!(b.date >= oldest);
+                if b.date < today {
+                    assert!(b.hour.is_none());
+                }
+                got.add(*t);
+            }
+            assert_eq!(got, expected_in_window);
+            // 幂等性
+            history.compact(today);
+            assert_eq!(history.buckets, snapshot_after_first);
+        }
+    }
+
+    #[test]
+    fn prop_usage_cache_limits_are_symmetric_and_failure_never_replaces_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json.gz");
+        let store = UsageStore::load(path.clone());
+        let today = Local::now().date_naive();
+        let (mut label, totals) = fixtures();
+        for len in [0, 1, 63, 256, 1024] {
+            let mut history = UsageHistory::default();
+            label.name = "测\n".repeat(len);
+            history.record(bucket(today, 1), &label, totals, None);
+            let original = serde_json::to_vec(&history).unwrap();
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&original).unwrap();
+            let gzip = encoder.finish().unwrap();
+            let mut delta = UsageHistory::default();
+            delta.record(bucket(today, 2), &label, totals, None);
+            history.merge(&delta);
+            let merged_len = serde_json::to_vec(&history).unwrap().len() as u64;
+            // 分别命中压缩长度、解压长度、合并后长度三道边界。
+            for limit in [
+                gzip.len() as u64 - 1,
+                original.len() as u64 - 1,
+                merged_len - 1,
+                merged_len,
+            ] {
+                fs::write(&path, &gzip).unwrap();
+                let saved = store.write_changes(&delta, today, limit);
+                assert_eq!(
+                    saved.is_ok(),
+                    limit == merged_len,
+                    "len={len}, limit={limit}"
+                );
+                if saved.is_ok() {
+                    assert_eq!(read_cache(&path, limit).unwrap().buckets, history.buckets);
+                } else {
+                    assert_eq!(fs::read(&path).unwrap(), gzip);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_usage_failed_reads_keep_deltas_until_one_successful_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json.gz");
+        let today = Local::now().date_naive();
+        let (label, totals) = fixtures();
+        let key = bucket(today, 0);
+        let seed = UsageStore::load(path.clone());
+        seed.state
+            .lock()
+            .pending
+            .record(key.clone(), &label, totals, None);
+        seed.save();
+        let valid = fs::read(&path).unwrap();
+        for bad in [
+            b"not gzip".to_vec(),
+            valid[..valid.len() - 1].to_vec(),
+            [valid.as_slice(), b"trailing"].concat(),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            let store = UsageStore::load(path.clone());
+            for _ in 0..3 {
+                store
+                    .state
+                    .lock()
+                    .pending
+                    .record(key.clone(), &label, totals, None);
+                store.save();
+                assert_eq!(fs::read(&path).unwrap(), bad);
+            }
+            fs::write(&path, &valid).unwrap();
+            store.save();
+            store.save();
+            assert_eq!(
+                UsageStore::load(path.clone()).snapshot().buckets[&key].calls,
+                4
+            );
+        }
     }
 }

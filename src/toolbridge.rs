@@ -26,6 +26,7 @@ pub const TOOL_DETAILS: &[ToolDetail] = &[
 ];
 
 const NAMES_MAX: usize = 12_000;
+const MAX_REPAIR_DEPTH: usize = 128;
 static MARKDOWN_FENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)(?:\n|$)").unwrap());
 static TOOL_REQUEST_PREFIX: LazyLock<Regex> =
@@ -161,6 +162,30 @@ pub fn parse_tool_choice(value: Option<&Value>) -> ToolChoice {
     }
 }
 
+fn format_object_fields(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let props = obj.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    let required: HashSet<&str> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let fields: Vec<String> = props
+        .iter()
+        .map(|(k, v)| {
+            let star = if required.contains(k.as_str()) {
+                "*"
+            } else {
+                ""
+            };
+            format!("{k}{star}: {}", type_of(Some(v)))
+        })
+        .collect();
+    Some(fields.join(", "))
+}
+
 fn type_of(schema: Option<&Value>) -> String {
     let Some(obj) = schema.and_then(|v| v.as_object()) else {
         return "any".to_string();
@@ -185,30 +210,10 @@ fn type_of(schema: Option<&Value>) -> String {
         return format!("{}[]", type_of(obj.get("items")));
     }
     if typ == "object" || obj.contains_key("properties") {
-        let props = obj.get("properties").and_then(|v| v.as_object());
-        let Some(props) = props else {
-            return "object".to_string();
+        return match format_object_fields(obj) {
+            Some(fields) => format!("{{{fields}}}"),
+            None => "object".to_string(),
         };
-        if props.is_empty() {
-            return "object".to_string();
-        }
-        let required: HashSet<&str> = obj
-            .get("required")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-        let fields: Vec<String> = props
-            .iter()
-            .map(|(k, v)| {
-                let star = if required.contains(k.as_str()) {
-                    "*"
-                } else {
-                    ""
-                };
-                format!("{k}{star}: {}", type_of(Some(v)))
-            })
-            .collect();
-        return format!("{{{}}}", fields.join(", "));
     }
     if typ.is_empty() {
         "any".to_string()
@@ -218,50 +223,32 @@ fn type_of(schema: Option<&Value>) -> String {
 }
 
 fn signature(def: &ToolDef, about: usize) -> String {
-    let params = def.parameters.as_ref().and_then(|v| v.as_object());
-    let required: HashSet<&str> = params
-        .and_then(|p| p.get("required"))
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+    let args = def
+        .parameters
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(format_object_fields)
         .unwrap_or_default();
-    let args: Vec<String> = params
-        .and_then(|p| p.get("properties"))
-        .and_then(|v| v.as_object())
-        .map(|props| {
-            props
-                .iter()
-                .map(|(k, v)| {
-                    let star = if required.contains(k.as_str()) {
-                        "*"
-                    } else {
-                        ""
-                    };
-                    format!("{k}{star}: {}", type_of(Some(v)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let desc = if about > 0 {
-        def.description
-            .as_deref()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        String::new()
-    };
-    let suffix = if desc.is_empty() {
-        String::new()
-    } else {
-        let chars: Vec<char> = desc.chars().collect();
-        if chars.len() > about {
-            format!(": {}…", chars[..about].iter().collect::<String>())
-        } else {
-            format!(": {desc}")
+    let mut text = format!("- {}({args})", def.name);
+    if about == 0 {
+        return text;
+    }
+    let mut chars = def
+        .description
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i > 0).then_some(' ').into_iter().chain(word.chars()))
+        .peekable();
+    if chars.peek().is_some() {
+        text.push_str(": ");
+        text.extend(chars.by_ref().take(about));
+        if chars.next().is_some() {
+            text.push('…');
         }
-    };
-    format!("- {}({}){suffix}", def.name, args.join(", "))
+    }
+    text
 }
 
 fn names_only(defs: &[ToolDef]) -> String {
@@ -457,82 +444,54 @@ fn looks_like_object_key_colon(chars: &[char], pos: usize) -> bool {
     false
 }
 
-/// 递归校验关闭 `}` 或 `]` 后，外层容器栈对应的后续 token 是否合法。
-fn is_valid_after_closing(chars: &[char], pos: usize, remaining: &[JsonContainer]) -> bool {
-    let Some(&parent) = remaining.last() else {
-        return pos >= chars.len();
-    };
-    if pos >= chars.len() {
-        return false;
-    }
-    let outer = &remaining[..remaining.len() - 1];
-    match parent {
-        JsonContainer::Object => match chars[pos] {
-            ',' => {
-                let next = skip_ws(chars, pos + 1);
-                if looks_like_object_key_colon(chars, next) {
-                    return true;
+/// 迭代校验关闭 `}` 或 `]` 后，外层容器栈对应的后续 token 是否合法。
+fn is_valid_after_closing(chars: &[char], mut pos: usize, mut remaining: &[JsonContainer]) -> bool {
+    while let Some((&parent, outer)) = remaining.split_last() {
+        if pos >= chars.len() {
+            return false;
+        }
+        match parent {
+            JsonContainer::Object => match chars[pos] {
+                ',' => {
+                    let next = skip_ws(chars, pos + 1);
+                    if looks_like_object_key_colon(chars, next) {
+                        return true;
+                    }
+                    if next < chars.len() && chars[next] == '}' {
+                        pos = skip_ws(chars, next + 1);
+                        remaining = outer;
+                    } else {
+                        return false;
+                    }
                 }
-                next < chars.len()
-                    && chars[next] == '}'
-                    && is_valid_after_closing(chars, skip_ws(chars, next + 1), outer)
-            }
-            '}' => is_valid_after_closing(chars, skip_ws(chars, pos + 1), outer),
-            _ => false,
-        },
-        JsonContainer::Array => match chars[pos] {
-            ',' => {
-                let next = skip_ws(chars, pos + 1);
-                if looks_like_value_start(chars, next) {
-                    return true;
+                '}' => {
+                    pos = skip_ws(chars, pos + 1);
+                    remaining = outer;
                 }
-                next < chars.len()
-                    && chars[next] == ']'
-                    && is_valid_after_closing(chars, skip_ws(chars, next + 1), outer)
-            }
-            ']' => is_valid_after_closing(chars, skip_ws(chars, pos + 1), outer),
-            _ => false,
-        },
-    }
-}
-
-/// 判断字符串值中的 `"` 是否为真正的字符串结束引号，而非未转义的内部引号。
-fn is_real_value_string_end(chars: &[char], pos: usize, stack: &[JsonContainer]) -> bool {
-    let Some(&top) = stack.last() else {
-        return pos >= chars.len();
-    };
-    if pos >= chars.len() {
-        return false;
-    }
-    let outer = &stack[..stack.len() - 1];
-    match top {
-        JsonContainer::Object => match chars[pos] {
-            ',' => {
-                let next = skip_ws(chars, pos + 1);
-                if looks_like_object_key_colon(chars, next) {
-                    return true;
+                _ => return false,
+            },
+            JsonContainer::Array => match chars[pos] {
+                ',' => {
+                    let next = skip_ws(chars, pos + 1);
+                    if looks_like_value_start(chars, next) {
+                        return true;
+                    }
+                    if next < chars.len() && chars[next] == ']' {
+                        pos = skip_ws(chars, next + 1);
+                        remaining = outer;
+                    } else {
+                        return false;
+                    }
                 }
-                next < chars.len()
-                    && chars[next] == '}'
-                    && is_valid_after_closing(chars, skip_ws(chars, next + 1), outer)
-            }
-            '}' => is_valid_after_closing(chars, skip_ws(chars, pos + 1), outer),
-            _ => false,
-        },
-        JsonContainer::Array => match chars[pos] {
-            ',' => {
-                let next = skip_ws(chars, pos + 1);
-                if looks_like_value_start(chars, next) {
-                    return true;
+                ']' => {
+                    pos = skip_ws(chars, pos + 1);
+                    remaining = outer;
                 }
-                next < chars.len()
-                    && chars[next] == ']'
-                    && is_valid_after_closing(chars, skip_ws(chars, next + 1), outer)
-            }
-            ']' => is_valid_after_closing(chars, skip_ws(chars, pos + 1), outer),
-            _ => false,
-        },
+                _ => return false,
+            },
+        }
     }
+    pos >= chars.len()
 }
 
 /// 容错修复模型在 `<client_tool_call>` 内输出的不规范 JSON：
@@ -565,12 +524,18 @@ fn repair_json_payload(raw: &str) -> String {
         }
         match ch {
             '{' => {
+                if stack.len() >= MAX_REPAIR_DEPTH {
+                    return text.to_owned();
+                }
                 stack.push(JsonContainer::Object);
                 expect = JsonExpect::KeyOrEnd;
                 out.push('{');
                 i += 1;
             }
             '[' => {
+                if stack.len() >= MAX_REPAIR_DEPTH {
+                    return text.to_owned();
+                }
                 stack.push(JsonContainer::Array);
                 expect = JsonExpect::Value;
                 out.push('[');
@@ -649,7 +614,7 @@ fn repair_json_payload(raw: &str) -> String {
                         let is_end = if is_key {
                             next_pos < chars.len() && chars[next_pos] == ':'
                         } else {
-                            is_real_value_string_end(&chars, next_pos, &stack)
+                            is_valid_after_closing(&chars, next_pos, &stack)
                         };
                         if is_end {
                             out.push('"');
@@ -780,6 +745,20 @@ fn json_tool_request(
     Some(replies_from(calls, allowed, "input"))
 }
 
+fn starts_code_fence(rest: &str) -> bool {
+    if rest.starts_with("~~~") {
+        return true;
+    }
+    if !rest.starts_with("```") {
+        return false;
+    }
+    let run = rest.bytes().take_while(|&b| b == b'`').count();
+    let tail = &rest[run..];
+    let first_line = tail.split_once('\n').map_or(tail, |(line, _)| line);
+    // CommonMark §4.5：反引号围栏的 info string 不能包含反引号。
+    !first_line.contains('`')
+}
+
 /// 返回可转发的前缀长度，区分完整的协议候选标记和分片尾部的半截定界符。
 fn text_prefix(
     markdown: &mut Markdown,
@@ -790,14 +769,13 @@ fn text_prefix(
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
-        if block_start == Some(at) && markdown.prose() && !markdown.at_line_start() {
-            // Quick 的思考隔开了两个正文块。只给解析器一个逻辑行首，不改写正文。
+        if block_start == Some(at) && markdown.prose() {
+            // Quick 的思考隔开了两个正文块。给解析器一个逻辑行首并重置前段缩进，不改写正文。
             markdown.observe("\n");
         }
         if markdown.prose()
             && (rest.starts_with(TOOL_OPEN)
-                || (markdown.at_line_start()
-                    && (rest.starts_with("```") || rest.starts_with("~~~"))))
+                || (markdown.at_line_start() && starts_code_fence(rest)))
         {
             return (at, true);
         }
@@ -1051,6 +1029,11 @@ impl BridgeStream {
 }
 
 #[cfg(test)]
+pub(crate) fn test_repair_json_payload(raw: &str) -> String {
+    repair_json_payload(raw)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1253,6 +1236,28 @@ mod tests {
             ),
             Err(ToolCallError::Invalid)
         ));
+    }
+
+    #[test]
+    fn compact_descriptions_match_normalize_then_truncate_at_every_boundary() {
+        for description in ["", " \t\n", "  取🙂值\n  file\t名  ", "a\u{3000}b\r\nc"] {
+            let tool = ToolDef {
+                name: "Read".into(),
+                description: Some(description.into()),
+                parameters: None,
+            };
+            let normalized = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            for max in 0..=normalized.chars().count() + 1 {
+                let prefix: String = normalized.chars().take(max).collect();
+                let expected = if prefix.is_empty() {
+                    "- Read()".to_owned()
+                } else {
+                    let suffix = if prefix == normalized { "" } else { "…" };
+                    format!("- Read(): {prefix}{suffix}")
+                };
+                assert_eq!(signature(&tool, max), expected);
+            }
+        }
     }
 
     #[test]
