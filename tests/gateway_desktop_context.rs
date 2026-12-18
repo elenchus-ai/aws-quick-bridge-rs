@@ -59,6 +59,148 @@ async fn reply(quick: &TcpListener, request: RequestBuilder, mode: &str, usage: 
     response.unwrap().error_for_status().unwrap()
 }
 
+async fn message_usage(response: Response, stream: bool) -> Value {
+    if !stream {
+        return response.json::<Value>().await.unwrap()["usage"].clone();
+    }
+    let events = response.text().await.unwrap();
+    assert!(events.contains("event: message_stop"));
+    events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .find(|v| v["type"] == "message_delta")
+        .unwrap()["usage"]
+        .clone()
+}
+
+fn total_input(usage: &Value) -> u64 {
+    [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .map(|key| usage[key].as_u64().unwrap())
+    .into_iter()
+    .sum()
+}
+
+async fn check_window_pressure(client: &Client, base: &str, quick: &TcpListener) {
+    for (route, stream, model, beta, window, quick_window, used) in [
+        (
+            "",
+            true,
+            "smart",
+            false,
+            200_000u64,
+            1_000_000u64,
+            950_000u64,
+        ),
+        ("", false, "smart[1m]", false, 1_000_000, 200_000, 150_000),
+        (
+            "/claude-desktop",
+            true,
+            "claude-opus-bridge",
+            true,
+            1_000_000,
+            320_000,
+            270_000,
+        ),
+        (
+            "/claude-desktop",
+            false,
+            "claude-opus-bridge",
+            false,
+            200_000,
+            200_000,
+            150_000,
+        ),
+    ] {
+        let mut request = client
+            .post(format!("{base}{route}/v1/messages"))
+            .bearer_auth(KEY);
+        if beta {
+            request = request.header("anthropic-beta", "other-feature, context-1m-2025-08-07");
+        }
+        let request = request.json(&json!({
+            "model":model, "stream":stream, "max_tokens":64_000,
+            "messages":[{"role":"user","content":"Continue"}],
+            "tools":[{"name":"Read","input_schema":{"type":"object"}}]
+        }));
+        let response = reply(
+            quick,
+            request,
+            "smart",
+            json!({
+                "input_tokens":100,"cache_read_tokens":used-100,"cache_write_tokens":0,
+                "output_tokens":250,"context_window":quick_window
+            }),
+        )
+        .await;
+        let usage = message_usage(response, stream).await;
+        // All four Quick windows have 50,000 tokens left before reserving the next turn.
+        assert_eq!(
+            total_input(&usage),
+            window - (50_000 - 8_192 - 8_192),
+            "{model}, beta={beta}"
+        );
+        assert_eq!(usage["output_tokens"], 250);
+    }
+}
+
+async fn check_compacted_usage(
+    client: &Client,
+    base: &str,
+    quick: &TcpListener,
+    pool: &AccountPool,
+) {
+    for (route, stream) in [
+        ("", false),
+        ("", true),
+        ("/claude-desktop", false),
+        ("/claude-desktop", true),
+    ] {
+        let url = format!("{base}{route}/v1/messages");
+        let body = json!({
+            "model": "claude-opus-bridge", "stream": stream, "max_tokens": 4096,
+            "system": "Use the client's tools.",
+            "messages": [{"role":"user","content":format!("Summary: {}", "Inspect the local project. ".repeat(350))}],
+            "tools": [{"name":"Read","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}}}}]
+        });
+        let count: Value = client
+            .post(format!("{url}/count_tokens"))
+            .bearer_auth(KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let expected = count["input_tokens"].as_u64().unwrap();
+        assert!((2000..3000).contains(&expected));
+        let response = reply(
+            quick,
+            client.post(&url).bearer_auth(KEY).json(&body),
+            "smart",
+            json!({"input_tokens":252,"cache_read_tokens":132_636,"cache_write_tokens":0,
+                "output_tokens":1729,"context_window":1_000_000}),
+        )
+        .await;
+        let usage = message_usage(response, stream).await;
+        assert_eq!(total_input(&usage), expected + 4096 + 8192);
+        assert_eq!(usage["cache_read_input_tokens"], expected - 252);
+        assert_eq!(usage["cache_creation_input_tokens"], 0);
+        assert_eq!(usage["output_tokens"], 1729);
+        let logs = pool.snapshot().logs;
+        let raw = logs.iter().find(|l| l.output_tokens == 1729).unwrap();
+        assert_eq!((raw.input_tokens, raw.cached_tokens), (132_888, 132_636));
+        assert_eq!(raw.context.unwrap().used_tokens, Some(132_888));
+    }
+}
+
 #[tokio::test]
 async fn discovered_routes_use_1m_only_after_quick_confirms_the_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -173,16 +315,13 @@ async fn discovered_routes_use_1m_only_after_quick_confirms_the_window() {
             .unwrap()
             .starts_with("text/event-stream")
     );
-    let events = response.text().await.unwrap();
-    let usage = events
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        .find(|event| event["type"] == "message_delta")
-        .unwrap();
-    assert_eq!(usage["usage"]["input_tokens"], 70_000);
-    assert_eq!(usage["usage"]["cache_read_input_tokens"], 170_000);
-    assert!(events.contains("event: message_stop"));
+    let usage = message_usage(response, true).await;
+    assert_eq!(total_input(&usage), 240_000 + 1024);
+    assert_eq!(usage["cache_read_input_tokens"], 0);
+    let logs = pool.snapshot().logs;
+    let raw = logs.iter().find(|l| l.cached_tokens == 170_000).unwrap();
+    assert_eq!(raw.input_tokens - raw.cached_tokens, 70_000);
+    assert_eq!(raw.context.unwrap().used_tokens, Some(240_000));
     assert_eq!(models(&client, &base).await[1]["supports_1m"], true);
 
     reply(
@@ -198,5 +337,7 @@ async fn discovered_routes_use_1m_only_after_quick_confirms_the_window() {
     assert!(no_1m(&models(&client, &base).await));
     pool.set_enabled(&secondary_key, false).unwrap();
     assert_eq!(models(&client, &base).await[1]["supports_1m"], true);
+    check_compacted_usage(&client, &format!("http://{}", gateway.addr), &quick, &pool).await;
+    check_window_pressure(&client, &format!("http://{}", gateway.addr), &quick).await;
     gateway.stop_and_wait().await;
 }

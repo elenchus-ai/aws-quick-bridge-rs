@@ -419,7 +419,12 @@ async fn check_desktop_tool_bridge(
             resumed["text"],
             format!("Local client tool output (call_id={tool_id}, name=Bash): {DESKTOP_STDOUT}")
         );
-        assert!(resumed["custom_prompt"].is_null());
+        let reminder = resumed["custom_prompt"].as_str().unwrap();
+        assert!(reminder.contains("Bash(command*: string)") && reminder.contains("need_tool"));
+        assert!(reminder.contains("local client"));
+        assert!(!reminder.contains("private_tool"));
+        assert!(!reminder.contains("parameters") && !reminder.contains("Platform: win32"));
+        assert!(reminder.len() < preferences.len());
     }
 
     let blocked = request("blocked Desktop tool", false, &tools)

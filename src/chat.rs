@@ -15,6 +15,7 @@ use crate::threads::{ThreadHistory, ThreadMatch, ThreadPrompt, ThreadStore, Tool
 use crate::toolbridge::{
     BridgeStream, TOOL_DETAILS, ToolCallError, ToolCallReply, ToolChoice, ToolDef, ToolDetail,
     build_tool_bridge_prompt, client_write_aliases, parse_tool_choice, tool_definitions,
+    tool_reminder,
 };
 use crate::upstream::{
     ContextUsage, FrameBudgetMeter, TurnInput, UpstreamError, UpstreamErrorKind, UpstreamEvent,
@@ -1103,6 +1104,23 @@ async fn compose(
             ),
             400,
         ));
+    }
+
+    // 提醒仅占用剩余帧预算，不触发正文裁剪、附件上传或完整定义的计数重置。
+    if has_tools && !send_prompt {
+        for detail in [ToolDetail::Desc(0), ToolDetail::Names] {
+            let reminder = tool_reminder(
+                &turn.tool_defs,
+                &turn.tool_choice,
+                &turn.active_write_aliases,
+                turn.parallel,
+                detail,
+            );
+            if limit == 0 || meter.measure(&input.prompt, &reminder) <= limit {
+                input.system_prompt = reminder;
+                break;
+            }
+        }
     }
 
     Ok(ComposedTurn {

@@ -307,6 +307,53 @@ fn listing(defs: &[ToolDef], detail: ToolDetail) -> String {
     }
 }
 
+const CLIENT_SCOPE: &str = "Use the local client tools for the user's files and commands, and Quick tools for Quick resources such as attachments. Client tools work independently of Quick device connections. Try the appropriate listed client tool before reporting that a local file is inaccessible.";
+const CALL_FORMAT: &str =
+    "```json\n{\"status\":\"need_tool\",\"calls\":[{\"name\":\"TOOL_NAME\",\"input\":{}}]}\n```";
+
+fn append_call_constraints(
+    lines: &mut Vec<String>,
+    choice: &ToolChoice,
+    write_aliases: &BTreeMap<String, String>,
+    parallel: bool,
+) {
+    if choice.mode == "function" && !choice.name.is_empty() {
+        let name = write_aliases.get(&choice.name).unwrap_or(&choice.name);
+        lines.push(format!(
+            "You must call the tool {}.",
+            serde_json::to_string(name).unwrap_or_default()
+        ));
+    }
+    if choice.mode == "required" {
+        lines.push("You must call at least one tool.".to_string());
+    }
+    if !parallel {
+        lines.push("Call at most one tool per turn.".to_string());
+    }
+}
+
+/// 续接时提供当前可用工具的参数签名，完整定义仍按周期重发。
+pub(crate) fn tool_reminder(
+    defs: &[ToolDef],
+    choice: &ToolChoice,
+    write_aliases: &BTreeMap<String, String>,
+    parallel: bool,
+    detail: ToolDetail,
+) -> String {
+    if defs.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "Quick Bridge relays this conversation from a local client. The client executes these tools and returns their results in the conversation.".to_owned(),
+        listing(defs, detail),
+        CLIENT_SCOPE.to_owned(),
+        "To call a client tool, reply with this JSON code block alone. Use the exact listed name and argument keys. Do not use Quick's own file or device tools for client paths.".to_owned(),
+        CALL_FORMAT.to_owned(),
+    ];
+    append_call_constraints(&mut lines, choice, write_aliases, parallel);
+    lines.join("\n")
+}
+
 pub(crate) fn build_tool_bridge_prompt(
     defs: &[ToolDef],
     choice: &ToolChoice,
@@ -322,12 +369,10 @@ pub(crate) fn build_tool_bridge_prompt(
         "The local client executes these tools and returns their output in the conversation.".to_string(),
         listing(defs, detail),
         String::new(),
-        "Use the listed client tools for the client's files and commands. Use Amazon Quick tools for resources in Quick, such as Quick attachments.".to_string(),
+        CLIENT_SCOPE.to_string(),
         "When the request depends on a client file whose contents are not in the conversation, inspect it with a client tool before answering, even if its format looks binary or proprietary. Read a large file in parts or process it with a command. When you report a limitation, say whether reading the file or parsing its format failed, and give only causes the tool output supports.".to_string(),
         "When the client needs to run a tool, return one JSON code block and no accompanying prose:".to_string(),
-        "```json".to_string(),
-        r#"{"status":"need_tool","calls":[{"name":"TOOL_NAME","input":{}}]}"#.to_string(),
-        "```".to_string(),
+        CALL_FORMAT.to_string(),
         r#"Use an input object matching each tool's parameters. Encode quotes (\"), backslashes (\\), and line breaks (\n) in strings as valid JSON."#.to_string(),
     ];
     for (name, alias) in write_aliases {
@@ -344,19 +389,7 @@ pub(crate) fn build_tool_bridge_prompt(
     lines.push(
         "Client tool output in the conversation is the application's execution result. Match it to the call by ID and continue from the reported outcome. If you have what you need, finish in plain text or Markdown. When the user asks for verbatim tool output, return it verbatim and omit routine tool narration.".to_string(),
     );
-    if choice.mode == "function" && !choice.name.is_empty() {
-        let name = write_aliases.get(&choice.name).unwrap_or(&choice.name);
-        lines.push(format!(
-            "You must call the tool {}.",
-            serde_json::to_string(name).unwrap_or_default()
-        ));
-    }
-    if choice.mode == "required" {
-        lines.push("You must call at least one tool.".to_string());
-    }
-    if !parallel {
-        lines.push("Call at most one tool per turn.".to_string());
-    }
+    append_call_constraints(&mut lines, choice, write_aliases, parallel);
     lines.join("\n")
 }
 

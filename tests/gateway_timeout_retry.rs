@@ -38,6 +38,13 @@ async fn accept_turn(listener: &TcpListener) -> (WebSocketStream<TcpStream>, Val
     panic!("socket closed before user_message");
 }
 
+fn assert_read_reminder(frame: &Value) {
+    let prompt = frame["custom_prompt"].as_str().unwrap();
+    assert!(prompt.contains("Read(file: string)") && prompt.contains("need_tool"));
+    assert!(prompt.contains("local client") && prompt.contains("Quick"));
+    assert!(!prompt.contains("\"parameters\""));
+}
+
 async fn check_tool_screenshots(
     client: &reqwest::Client,
     url: &str,
@@ -299,7 +306,7 @@ async fn desktop_retries_large_tool_result_on_original_thread_only_after_confirm
                     anchored_thread = Some(frame["thread_id"].clone());
                 } else {
                     assert_eq!(Some(&frame["thread_id"]), anchored_thread.as_ref());
-                    assert!(frame["custom_prompt"].is_null());
+                    assert_read_reminder(&frame);
                 }
                 send(&mut ws, "text_delta", json!({"text":"Ready"})).await;
                 complete(&mut ws).await;
@@ -307,7 +314,7 @@ async fn desktop_retries_large_tool_result_on_original_thread_only_after_confirm
             let (mut socket, original) = accept_turn(&ws).await;
             if let Some(id) = anchored_thread {
                 assert_eq!(original["thread_id"], id);
-                assert!(original["custom_prompt"].is_null());
+                assert_read_reminder(&original);
             }
             send(&mut socket,"text_delta",json!({"text":r#"<client_tool_call>{"name":"Read","arguments":{"file":"document.txt"}}</client_tool_call>"#})).await;
             complete(&mut socket).await;
@@ -415,7 +422,7 @@ async fn desktop_retries_large_tool_result_on_original_thread_only_after_confirm
                         .starts_with("Continue with the next section")
                 );
                 assert!(next["attachments"].is_null());
-                assert!(next["custom_prompt"].is_null());
+                assert_read_reminder(&next);
                 send(
                     &mut continued,
                     "text_delta",
@@ -467,7 +474,7 @@ async fn desktop_retries_large_tool_result_on_original_thread_only_after_confirm
             assert_eq!(first["attachments"], second["attachments"]);
             assert_eq!(first["custom_prompt"], second["custom_prompt"]);
             if warmups == 0 {
-                assert!(second["custom_prompt"].is_null());
+                assert_read_reminder(&second);
             }
         }
     }

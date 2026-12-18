@@ -146,7 +146,9 @@ async fn reduced_tool_definitions_upgrade_when_the_full_schema_fits() {
     )
     .await
     .unwrap();
-    assert!(reused.input.system_prompt.is_empty());
+    assert!(reused.input.system_prompt.contains("Read"));
+    assert!(reused.input.system_prompt.contains("need_tool"));
+    assert!(!reused.input.system_prompt.contains("Long description"));
     assert_eq!(reused.prompt_state.tool_anchor.unwrap().reused_turns, 1);
     thread.prompt = reused.prompt_state;
 
@@ -181,6 +183,83 @@ async fn reduced_tool_definitions_upgrade_when_the_full_schema_fits() {
     .await
     .unwrap();
     assert!(replay.input.system_prompt.contains("\"folder\""));
+}
+
+#[tokio::test]
+async fn tool_reminders_respect_selection_and_leave_room_for_the_entire_message() {
+    let mut cfg = Settings::from_options(&serde_json::Map::new());
+    let auth: AccountRecord = serde_json::from_value(json!({"access":"fixture"})).unwrap();
+    let session = UpstreamSession::from_auth(&auth, &cfg);
+    let mut body = json!({
+        "messages":[{"role":"user","content":"Do the next task. ".repeat(300)}],
+        "tools":[
+            {"type":"function","function":{"name":"Read"}},
+            {"type":"function","function":{"name":"Write","parameters":{
+                "type":"object","properties":{"file_path":{"enum":["x".repeat(5000)]}}
+            }}}
+        ],
+        "tool_choice":{"type":"function","function":{"name":"Write"}},
+        "parallel_tool_calls":false
+    });
+    let turn = prepare(&body, &cfg).unwrap();
+    let first = compose(
+        &turn,
+        "smart",
+        &auth,
+        &cfg,
+        &session,
+        ComposeContext::initial("thread", None),
+    )
+    .await
+    .unwrap();
+    let thread = ThreadMatch {
+        id: first.input.thread_id.clone(),
+        prompt: first.prompt_state,
+        from: 0,
+        attachment: None,
+    };
+    let base = FrameBudgetMeter::new(&session, &cfg, &first.input).measure(&first.input.prompt, "");
+    for extra in [10_000, 2_000, 0] {
+        cfg.max_frame_bytes = base + extra;
+        let reused = compose(
+            &turn,
+            "smart",
+            &auth,
+            &cfg,
+            &session,
+            ComposeContext::initial("thread", Some(&thread)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused.input.prompt, first.input.prompt);
+        assert!(reused.input.attachments.is_empty());
+        assert!(frame_bytes(&user_message(&session, &cfg, &reused.input)) <= cfg.max_frame_bytes);
+        let prompt = &reused.input.system_prompt;
+        if extra == 0 {
+            assert!(prompt.is_empty());
+        } else {
+            assert!(prompt.contains(r#"You must call the tool "client_Write"."#));
+            assert!(prompt.contains("Call at most one tool"));
+            assert!(!prompt.contains("Read"));
+            assert_eq!(prompt.contains("file_path"), extra == 10_000);
+        }
+        assert_eq!(reused.prompt_state.tool_anchor.unwrap().reused_turns, 1);
+    }
+    cfg.max_frame_bytes = 63_000;
+    body["tool_choice"] = json!("none");
+    let disabled = prepare(&body, &cfg).unwrap();
+    let no_tools = compose(
+        &disabled,
+        "smart",
+        &auth,
+        &cfg,
+        &session,
+        ComposeContext::initial("thread", Some(&thread)),
+    )
+    .await
+    .unwrap();
+    assert!(!no_tools.input.system_prompt.contains("need_tool"));
+    assert!(no_tools.prompt_state.tool_anchor.is_none());
 }
 
 async fn compose_with_attachment(messages: Value, limit: usize, path: String) -> TurnInput {

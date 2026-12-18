@@ -57,6 +57,18 @@ Rust 重写的 Amazon Quick（QuickWork）多协议桥接器，内置自主实�
 
 Quick Bridge 从实际请求的用量响应读取窗口上限。所有启用账号都为某个固定档位确认 1M 后，Claude Desktop 下次启动时会给该档位的新会话默认使用 1M。旧用量记录缺少档位信息，升级后需要先在该档位完成一次收到窗口上报的请求。Quick Auto 沿用标准窗口。[网关发现与上下文窗口](https://claude.com/docs/third-party/claude-desktop/gateway#context-window-and-compaction)
 
+### 上下文与自动压缩
+
+Quick 的服务端上下文也占用窗口，新线程就会有这部分开销。Claude Code 和 Claude Desktop 的 Messages 响应会告诉客户端两端都还能容纳多少内容，帮助客户端决定何时压缩对话。网关先取客户端和 Quick 剩余 Token 数中较小的一个，再为下一轮预留空间，最低剩余量为零。
+
+- 客户端窗口默认按 200K 计算。带 `[1m]` 后缀、`context-1m-2025-08-07` 请求标记或可识别的[原生 1M 模型](https://code.claude.com/docs/en/model-config#extended-context)按 1M 计算。客户端本地单独设置的压缩阈值对网关不可见。
+- 客户端输入使用 `count_tokens` 对原始系统提示、消息和工具定义的估算。Quick 的窗口和已用量取自本轮同一次模型调用。缺少任一项时，沿用客户端估算和 Quick 输入用量中较小的值，不推算上游剩余空间。
+- 下一轮输出最多预留 8,192 个 Token，若本轮 `max_tokens` 更小则按该值预留。有可调用的客户端工具时，另为工具结果预留 8,192 个 Token。
+
+例如，客户端还剩 100,000 个 Token，Quick 还剩 50,000 个，两项预留合计 16,384 个，客户端看到的可用空间为 33,616 个。预留会计入 Messages 响应的输入占用，`count_tokens` 仍只估算请求本身。输出 Token、网关请求日志、用量统计及窗口发现仍采用 Quick 的实际报告。
+
+复用线程时，网关会用剩余帧空间提醒模型当前可用的客户端工具、参数和调用方式。空间不足时先精简为工具名，仍放不下则保留正文。工具定义变化时立即更新，定义不变时每六次续接重新发送一次。读取本地文件由客户端执行，无需连接 Quick 设备。
+
 ### 使用 CC Switch 导入 Claude Desktop
 
 1. 在「客户端接入 → Claude Desktop」点击「导入 CC Switch」。CC Switch 4.0.39 支持此导入链接。

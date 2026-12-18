@@ -472,7 +472,7 @@ async fn execute_request(
     }
     let (mut chat_body, mut conversation, anthropic_req, responses_req) = match api {
         ApiKind::Messages => {
-            let mut req = anthropic::to_chat(&body);
+            let mut req = anthropic::to_chat_with_headers(&body, &headers);
             let c = std::mem::take(&mut req.chat);
             let conv = std::mem::take(&mut req.conversation);
             (c, conv, Some(req), None)
